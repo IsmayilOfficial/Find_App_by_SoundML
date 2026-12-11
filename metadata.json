@@ -1,0 +1,4 @@
+{
+  "name": "Find App by Sound ML",
+  "description": "Audio sound classification web app replicating the Find_App_by_SoundML MFCC feature extraction and MLP neural network pipeline."
+}
