@@ -9,20 +9,46 @@ export interface WavProperties {
   originalMax: number;
   normalizedMin: number;
   normalizedMax: number;
+  rmsEnergy: number;
+  zeroCrossingRate: number;
+}
+
+export interface SpectrogramData {
+  frames: number;
+  bins: number;
+  minDb: number;
+  maxDb: number;
+  /** Row-major [frame][melBin] normalized/clamped dB values */
+  values: number[][];
+}
+
+export interface MfccHeatmapData {
+  frames: number;
+  coefficients: number;
+  minVal: number;
+  maxVal: number;
+  /** Row-major [frame][coeffIndex] values */
+  values: number[][];
 }
 
 export interface DecodedAudio {
   properties: WavProperties;
   mono22k: Float32Array;
   waveformPreview: number[];
+  waveformEnvelope: number[];
   mfcc: number[];
+  mfccHeatmap: MfccHeatmapData;
+  spectrogram: SpectrogramData;
 }
 
+export const MAX_WAV_BYTES = 25 * 1024 * 1024;
 const TARGET_SAMPLE_RATE = 22050;
 const N_FFT = 2048;
 const HOP_LENGTH = 512;
 const N_MELS = 128;
 const N_MFCC = 40;
+const MAX_VIS_FRAMES = 64;
+const SPECTROGRAM_BINS = 48;
 
 // Precompute Hann window of size N_FFT
 const HANN_WINDOW = new Float64Array(N_FFT);
@@ -142,13 +168,19 @@ export function parseWavHeadersAndMono(buffer: Buffer): {
   properties: WavProperties;
   mono: Float32Array;
 } {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) {
+    throw new Error('Empty audio payload');
+  }
+  if (buffer.length > MAX_WAV_BYTES) {
+    throw new Error(`WAV file exceeds ${MAX_WAV_BYTES / (1024 * 1024)} MB maximum upload limit`);
+  }
   if (buffer.length < 44) {
     throw new Error('WAV file too small or invalid header');
   }
   const riff = buffer.toString('ascii', 0, 4);
   const wave = buffer.toString('ascii', 8, 12);
   if (riff !== 'RIFF' || wave !== 'WAVE') {
-    throw new Error('Invalid RIFF/WAVE signature');
+    throw new Error('Invalid RIFF/WAVE signature — only PCM/Float WAV files are supported');
   }
 
   let offset = 12;
@@ -177,23 +209,31 @@ export function parseWavHeadersAndMono(buffer: Buffer): {
       break;
     }
 
-    // Chunks are word-aligned (even byte boundary)
     offset = chunkDataStart + chunkSize + (chunkSize % 2);
   }
 
   if (dataOffset < 0 || dataSize <= 0) {
     throw new Error('No PCM audio data chunk found in WAV file');
   }
+  if (numChannels <= 0 || numChannels > 16 || sampleRate <= 0 || sampleRate > 384000) {
+    throw new Error('Unsupported WAV channel count or sample rate');
+  }
 
   const bytesPerSample = Math.max(1, Math.floor(bitDepth / 8));
   const blockAlign = bytesPerSample * numChannels;
   const frameCount = Math.floor(dataSize / blockAlign);
+  if (frameCount === 0) {
+    throw new Error('WAV file contains zero audio frames');
+  }
   const mono = new Float32Array(frameCount);
 
   let originalMin = Infinity;
   let originalMax = -Infinity;
   let normalizedMin = Infinity;
   let normalizedMax = -Infinity;
+  let energySum = 0;
+  let zeroCrossings = 0;
+  let prevSample = 0;
 
   for (let i = 0; i < frameCount; i++) {
     let channelSum = 0;
@@ -236,9 +276,17 @@ export function parseWavHeadersAndMono(buffer: Buffer): {
 
     const monoVal = channelSum / numChannels;
     mono[i] = monoVal;
+    energySum += monoVal * monoVal;
+    if (i > 0 && ((prevSample >= 0 && monoVal < 0) || (prevSample < 0 && monoVal >= 0))) {
+      zeroCrossings++;
+    }
+    prevSample = monoVal;
     if (monoVal < normalizedMin) normalizedMin = monoVal;
     if (monoVal > normalizedMax) normalizedMax = monoVal;
   }
+
+  const rmsEnergy = Math.sqrt(energySum / frameCount);
+  const zeroCrossingRate = frameCount > 1 ? zeroCrossings / (frameCount - 1) : 0;
 
   return {
     properties: {
@@ -252,6 +300,8 @@ export function parseWavHeadersAndMono(buffer: Buffer): {
       originalMax: Number.isFinite(originalMax) ? originalMax : 0,
       normalizedMin: Number.isFinite(normalizedMin) ? Number(normalizedMin.toFixed(6)) : 0,
       normalizedMax: Number.isFinite(normalizedMax) ? Number(normalizedMax.toFixed(6)) : 0,
+      rmsEnergy: Number(rmsEnergy.toFixed(6)),
+      zeroCrossingRate: Number(zeroCrossingRate.toFixed(6)),
     },
     mono,
   };
@@ -292,7 +342,21 @@ export function computeWaveformPreview(samples: Float32Array, points = 160): num
   return preview;
 }
 
-export function extractMfcc40(samples22k: Float32Array): number[] {
+function downsampleFrames<T>(rows: T[], maxFrames: number): T[] {
+  if (rows.length <= maxFrames) return rows;
+  const out: T[] = [];
+  for (let i = 0; i < maxFrames; i++) {
+    const idx = Math.min(rows.length - 1, Math.floor((i * rows.length) / maxFrames));
+    out.push(rows[idx]);
+  }
+  return out;
+}
+
+export function extractAudioSpectraAndMfcc(samples22k: Float32Array): {
+  mfcc: number[];
+  mfccHeatmap: MfccHeatmapData;
+  spectrogram: SpectrogramData;
+} {
   const paddedLength = Math.max(N_FFT, samples22k.length);
   const signal =
     samples22k.length >= N_FFT
@@ -311,7 +375,6 @@ export function extractMfcc40(samples22k: Float32Array): number[] {
   const logMel = new Float64Array(N_MELS);
   const mfccAccum = new Float64Array(N_MFCC);
 
-  // Store frame-wise logMel to apply top_db=80 clamping like librosa.power_to_db
   const allLogMel: Float64Array[] = [];
   let maxDb = -Infinity;
 
@@ -338,11 +401,21 @@ export function extractMfcc40(samples22k: Float32Array): number[] {
   }
 
   const minDb = maxDb - 80;
+  const allFrameMfcc: number[][] = [];
+  const allFrameSpec: number[][] = [];
+  let mfccMin = Infinity;
+  let mfccMax = -Infinity;
+
+  // Group 128 Mel bins into SPECTROGRAM_BINS for compact high-res visual rendering
+  const binGroupSize = N_MELS / SPECTROGRAM_BINS;
+
   for (let f = 0; f < allLogMel.length; f++) {
     const row = allLogMel[f];
     for (let m = 0; m < N_MELS; m++) {
       logMel[m] = row[m] < minDb ? minDb : row[m];
     }
+
+    const frameMfcc = new Array<number>(N_MFCC);
     for (let c = 0; c < N_MFCC; c++) {
       const basis = DCT_BASIS[c];
       let sum = 0;
@@ -350,25 +423,70 @@ export function extractMfcc40(samples22k: Float32Array): number[] {
         sum += logMel[m] * basis[m];
       }
       mfccAccum[c] += sum;
+      const rounded = Number(sum.toFixed(3));
+      frameMfcc[c] = rounded;
+      if (rounded < mfccMin) mfccMin = rounded;
+      if (rounded > mfccMax) mfccMax = rounded;
     }
+    allFrameMfcc.push(frameMfcc);
+
+    const specRow = new Array<number>(SPECTROGRAM_BINS);
+    for (let b = 0; b < SPECTROGRAM_BINS; b++) {
+      const startBin = Math.floor(b * binGroupSize);
+      const endBin = Math.min(N_MELS, Math.floor((b + 1) * binGroupSize));
+      let dbSum = 0;
+      for (let m = startBin; m < endBin; m++) {
+        dbSum += logMel[m];
+      }
+      specRow[b] = Number((dbSum / Math.max(1, endBin - startBin)).toFixed(2));
+    }
+    allFrameSpec.push(specRow);
   }
 
   const meanMfcc: number[] = new Array(N_MFCC);
   for (let c = 0; c < N_MFCC; c++) {
     meanMfcc[c] = Number((mfccAccum[c] / allLogMel.length).toFixed(6));
   }
-  return meanMfcc;
+
+  const visMfcc = downsampleFrames(allFrameMfcc, MAX_VIS_FRAMES);
+  const visSpec = downsampleFrames(allFrameSpec, MAX_VIS_FRAMES);
+
+  return {
+    mfcc: meanMfcc,
+    mfccHeatmap: {
+      frames: visMfcc.length,
+      coefficients: N_MFCC,
+      minVal: Number.isFinite(mfccMin) ? mfccMin : -50,
+      maxVal: Number.isFinite(mfccMax) ? mfccMax : 50,
+      values: visMfcc,
+    },
+    spectrogram: {
+      frames: visSpec.length,
+      bins: SPECTROGRAM_BINS,
+      minDb: Number(minDb.toFixed(2)),
+      maxDb: Number(maxDb.toFixed(2)),
+      values: visSpec,
+    },
+  };
+}
+
+export function extractMfcc40(samples22k: Float32Array): number[] {
+  return extractAudioSpectraAndMfcc(samples22k).mfcc;
 }
 
 export function decodeAndExtractWav(buffer: Buffer): DecodedAudio {
   const { properties, mono } = parseWavHeadersAndMono(buffer);
   const mono22k = resampleLinear(mono, properties.sampleRate, TARGET_SAMPLE_RATE);
   const waveformPreview = computeWaveformPreview(mono22k, 160);
-  const mfcc = extractMfcc40(mono22k);
+  const waveformEnvelope = computeWaveformPreview(mono22k, 720);
+  const { mfcc, mfccHeatmap, spectrogram } = extractAudioSpectraAndMfcc(mono22k);
   return {
     properties,
     mono22k,
     waveformPreview,
+    waveformEnvelope,
     mfcc,
+    mfccHeatmap,
+    spectrogram,
   };
 }

@@ -1,3 +1,6 @@
+export type DatasetId = 'datasetM2' | 'dataset';
+export type ModelArchitectureId = 'basic_mlp' | 'compact_mlp' | 'deep_mlp';
+
 export interface MlpSample {
   id: string;
   fileName: string;
@@ -19,6 +22,10 @@ export interface ClassMetric {
   total: number;
   correct: number;
   accuracy: number;
+  precision: number;
+  recall: number;
+  f1Score: number;
+  support: number;
 }
 
 export interface ModelArchitectureLayer {
@@ -30,11 +37,23 @@ export interface ModelArchitectureLayer {
   rate?: number;
 }
 
+export interface DenseLayerWeights {
+  inDim: number;
+  outDim: number;
+  dropout: number;
+  w: Float64Array;
+  b: Float64Array;
+}
+
 export interface TrainedMlpModel {
-  datasetId: 'datasetM2' | 'dataset';
+  datasetId: DatasetId;
+  architectureId: ModelArchitectureId;
+  architectureName: string;
   classes: string[];
   inputDim: number;
   hiddenDim: number;
+  learningRate: number;
+  batchSize: number;
   totalParams: number;
   trainSamples: number;
   testSamples: number;
@@ -42,6 +61,12 @@ export interface TrainedMlpModel {
   bestEpoch: number;
   trainAccuracy: number;
   testAccuracy: number;
+  finalTrainLoss: number;
+  finalTestLoss: number;
+  macroPrecision: number;
+  macroRecall: number;
+  macroF1: number;
+  weightedF1: number;
   durationMs: number;
   history: EpochMetric[];
   perClassMetrics: ClassMetric[];
@@ -49,12 +74,7 @@ export interface TrainedMlpModel {
   architecture: ModelArchitectureLayer[];
   featureMean: Float64Array;
   featureStd: Float64Array;
-  w1: Float64Array;
-  b1: Float64Array;
-  w2: Float64Array;
-  b2: Float64Array;
-  w3: Float64Array;
-  b3: Float64Array;
+  layers: DenseLayerWeights[];
 }
 
 export interface PredictionResult {
@@ -63,6 +83,45 @@ export interface PredictionResult {
   probabilities: Array<{ className: string; probability: number }>;
   mfcc: number[];
 }
+
+export interface TrainingOptions {
+  epochs?: number;
+  batchSize?: number;
+  learningRate?: number;
+  architectureId?: ModelArchitectureId;
+}
+
+export interface ArchitectureSpec {
+  id: ModelArchitectureId;
+  name: string;
+  description: string;
+  hiddenDims: number[];
+  dropouts: number[];
+}
+
+export const MODEL_ARCHITECTURES: Record<ModelArchitectureId, ArchitectureSpec> = {
+  basic_mlp: {
+    id: 'basic_mlp',
+    name: 'Sequential MLP (Default)',
+    description: 'Original 40 -> 256 -> 256 -> Classes neural network with 50% dropout and ReLU activations.',
+    hiddenDims: [256, 256],
+    dropouts: [0.5, 0.5],
+  },
+  compact_mlp: {
+    id: 'compact_mlp',
+    name: 'Compact MLP (Fast)',
+    description: 'Optional lightweight 40 -> 128 -> 64 -> Classes architecture for low-variance smaller folds.',
+    hiddenDims: [128, 64],
+    dropouts: [0.35, 0.35],
+  },
+  deep_mlp: {
+    id: 'deep_mlp',
+    name: 'Deep MLP (3-Layer)',
+    description: 'Optional higher-capacity 40 -> 512 -> 256 -> 128 -> Classes architecture.',
+    hiddenDims: [512, 256, 128],
+    dropouts: [0.5, 0.4, 0.3],
+  },
+};
 
 // Deterministic PRNG matching random_state = 42 reproducibility
 function createSeededRng(seed: number): () => number {
@@ -85,15 +144,15 @@ function glorotUniform(rows: number, cols: number, rng: () => number): Float64Ar
   return arr;
 }
 
-function softmax(logits: Float64Array, offset: number, count: number): Float64Array {
+function softmax(logits: Float64Array, count: number): Float64Array {
   let maxVal = -Infinity;
   for (let i = 0; i < count; i++) {
-    if (logits[offset + i] > maxVal) maxVal = logits[offset + i];
+    if (logits[i] > maxVal) maxVal = logits[i];
   }
   const out = new Float64Array(count);
   let sum = 0;
   for (let i = 0; i < count; i++) {
-    const e = Math.exp(logits[offset + i] - maxVal);
+    const e = Math.exp(logits[i] - maxVal);
     out[i] = e;
     sum += e;
   }
@@ -103,22 +162,114 @@ function softmax(logits: Float64Array, offset: number, count: number): Float64Ar
   return out;
 }
 
-export function trainMlpClassifier(
-  datasetId: 'datasetM2' | 'dataset',
-  samples: MlpSample[],
-  options: { epochs?: number; batchSize?: number; learningRate?: number } = {}
-): TrainedMlpModel {
-  const startTime = Date.now();
-  const epochs = Math.max(10, Math.min(350, options.epochs ?? 120));
-  const batchSize = Math.max(8, Math.min(64, options.batchSize ?? 32));
-  const lr = options.learningRate ?? 0.0025;
+export function computeClassificationMetrics(
+  classes: string[],
+  confusionMatrix: number[][]
+): {
+  perClassMetrics: ClassMetric[];
+  macroPrecision: number;
+  macroRecall: number;
+  macroF1: number;
+  weightedF1: number;
+} {
+  const numClasses = classes.length;
+  const totalSamples = confusionMatrix.reduce(
+    (sum, row) => sum + row.reduce((rowSum, val) => rowSum + val, 0),
+    0
+  );
 
+  let precisionSum = 0;
+  let recallSum = 0;
+  let f1Sum = 0;
+  let weightedF1Sum = 0;
+
+  const perClassMetrics: ClassMetric[] = classes.map((className, idx) => {
+    const tp = confusionMatrix[idx]?.[idx] ?? 0;
+    const support = (confusionMatrix[idx] ?? []).reduce((a, b) => a + b, 0);
+    let predictedPositives = 0;
+    for (let r = 0; r < numClasses; r++) {
+      predictedPositives += confusionMatrix[r]?.[idx] ?? 0;
+    }
+    const recall = support > 0 ? tp / support : 0;
+    const precision = predictedPositives > 0 ? tp / predictedPositives : 0;
+    const f1 = precision + recall > 0 ? (2 * precision * recall) / (precision + recall) : 0;
+
+    precisionSum += precision;
+    recallSum += recall;
+    f1Sum += f1;
+    weightedF1Sum += f1 * support;
+
+    return {
+      className,
+      total: support,
+      support,
+      correct: tp,
+      accuracy: Number(recall.toFixed(4)),
+      precision: Number(precision.toFixed(4)),
+      recall: Number(recall.toFixed(4)),
+      f1Score: Number(f1.toFixed(4)),
+    };
+  });
+
+  return {
+    perClassMetrics,
+    macroPrecision: numClasses > 0 ? Number((precisionSum / numClasses).toFixed(4)) : 0,
+    macroRecall: numClasses > 0 ? Number((recallSum / numClasses).toFixed(4)) : 0,
+    macroF1: numClasses > 0 ? Number((f1Sum / numClasses).toFixed(4)) : 0,
+    weightedF1: totalSamples > 0 ? Number((weightedF1Sum / totalSamples).toFixed(4)) : 0,
+  };
+}
+
+interface TrainingContext {
+  datasetId: DatasetId;
+  spec: ArchitectureSpec;
+  epochs: number;
+  batchSize: number;
+  learningRate: number;
+  startTime: number;
+  rng: () => number;
+  classes: string[];
+  inputDim: number;
+  featureMean: Float64Array;
+  featureStd: Float64Array;
+  xTrain: Float64Array[];
+  yTrain: number[];
+  xTest: Float64Array[];
+  yTest: number[];
+  layers: DenseLayerWeights[];
+  bestLayers: DenseLayerWeights[];
+  bestValLoss: number;
+  bestEpoch: number;
+  adamStates: Array<{ mw: Float64Array; vw: Float64Array; mb: Float64Array; vb: Float64Array }>;
+  grads: Array<{ gw: Float64Array; gb: Float64Array }>;
+  activations: Float64Array[];
+  masks: Float64Array[];
+  deltas: Float64Array[];
+  trainOrder: number[];
+  adamStep: number;
+  history: EpochMetric[];
+}
+
+function initTrainingContext(
+  datasetId: DatasetId,
+  samples: MlpSample[],
+  options: TrainingOptions = {}
+): TrainingContext {
+  if (samples.length < 4) {
+    throw new Error('At least 4 valid audio samples are required to train the classifier');
+  }
+  const startTime = Date.now();
+  const epochs = Math.max(5, Math.min(350, options.epochs ?? 120));
+  const batchSize = Math.max(4, Math.min(64, options.batchSize ?? 32));
+  const learningRate = Math.max(0.0001, Math.min(0.05, options.learningRate ?? 0.0025));
+  const archId: ModelArchitectureId =
+    options.architectureId && options.architectureId in MODEL_ARCHITECTURES
+      ? options.architectureId
+      : 'basic_mlp';
+  const spec = MODEL_ARCHITECTURES[archId];
   const inputDim = 40;
-  const hiddenDim = 256;
-  const dropoutRate = 0.5;
   const rng = createSeededRng(42);
 
-  // LabelEncoder sorts unique class names alphabetically (matching sklearn.preprocessing.LabelEncoder)
   const classes = Array.from(new Set(samples.map((s) => s.className))).sort((a, b) =>
     a < b ? -1 : a > b ? 1 : 0
   );
@@ -126,7 +277,6 @@ export function trainMlpClassifier(
   const classToIdx = new Map<string, number>();
   classes.forEach((c, idx) => classToIdx.set(c, idx));
 
-  // Stratified/shuffled 80/20 split matching train_test_split(test_size=0.2, random_state=42)
   const indices = samples.map((_, idx) => idx);
   for (let i = indices.length - 1; i > 0; i--) {
     const j = Math.floor(rng() * (i + 1));
@@ -135,11 +285,10 @@ export function trainMlpClassifier(
     indices[j] = tmp;
   }
 
-  const testCount = Math.max(numClasses, Math.round(indices.length * 0.2));
+  const testCount = Math.max(numClasses, Math.min(indices.length - numClasses, Math.round(indices.length * 0.2)));
   const testIndices = indices.slice(0, testCount);
   const trainIndices = indices.slice(testCount);
 
-  // Compute feature standardization stats on train set only
   const featureMean = new Float64Array(inputDim);
   const featureStd = new Float64Array(inputDim);
 
@@ -176,359 +325,394 @@ export function trainMlpClassifier(
   const xTest = testIndices.map((idx) => encodeFeatures(samples[idx].features));
   const yTest = testIndices.map((idx) => classToIdx.get(samples[idx].className)!);
 
-  // Weights: 40 -> 256 -> 256 -> numClasses
-  let w1 = glorotUniform(inputDim, hiddenDim, rng);
-  let b1 = new Float64Array(hiddenDim);
-  let w2 = glorotUniform(hiddenDim, hiddenDim, rng);
-  let b2 = new Float64Array(hiddenDim);
-  let w3 = glorotUniform(hiddenDim, numClasses, rng);
-  let b3 = new Float64Array(numClasses);
-
-  // Best checkpoint state (matching Keras ModelCheckpoint save_best_only=True on val_loss)
-  let bestValLoss = Infinity;
-  let bestEpoch = 1;
-  let bestW1 = new Float64Array(w1);
-  let bestB1 = new Float64Array(b1);
-  let bestW2 = new Float64Array(w2);
-  let bestB2 = new Float64Array(b2);
-  let bestW3 = new Float64Array(w3);
-  let bestB3 = new Float64Array(b3);
-
-  // Adam state
-  const makeAdam = (len: number) => ({ m: new Float64Array(len), v: new Float64Array(len) });
-  const aW1 = makeAdam(w1.length);
-  const aB1 = makeAdam(b1.length);
-  const aW2 = makeAdam(w2.length);
-  const aB2 = makeAdam(b2.length);
-  const aW3 = makeAdam(w3.length);
-  const aB3 = makeAdam(b3.length);
-  let adamStep = 0;
-  const beta1 = 0.9;
-  const beta2 = 0.999;
-  const eps = 1e-7;
-
-  const adamUpdate = (
-    param: Float64Array,
-    grad: Float64Array,
-    state: { m: Float64Array; v: Float64Array },
-    step: number
-  ) => {
-    const b1Pow = 1 - Math.pow(beta1, step);
-    const b2Pow = 1 - Math.pow(beta2, step);
-    for (let i = 0; i < param.length; i++) {
-      const g = grad[i];
-      state.m[i] = beta1 * state.m[i] + (1 - beta1) * g;
-      state.v[i] = beta2 * state.v[i] + (1 - beta2) * g * g;
-      const mHat = state.m[i] / b1Pow;
-      const vHat = state.v[i] / b2Pow;
-      param[i] -= (lr * mHat) / (Math.sqrt(vHat) + eps);
-    }
-  };
-
-  // Scratch buffers
-  const gw1 = new Float64Array(w1.length);
-  const gb1 = new Float64Array(b1.length);
-  const gw2 = new Float64Array(w2.length);
-  const gb2 = new Float64Array(b2.length);
-  const gw3 = new Float64Array(w3.length);
-  const gb3 = new Float64Array(b3.length);
-
-  const h1 = new Float64Array(hiddenDim);
-  const mask1 = new Float64Array(hiddenDim);
-  const h2 = new Float64Array(hiddenDim);
-  const mask2 = new Float64Array(hiddenDim);
-  const logits = new Float64Array(numClasses);
-  const dLogits = new Float64Array(numClasses);
-  const dh2 = new Float64Array(hiddenDim);
-  const dh1 = new Float64Array(hiddenDim);
-
-  const evaluateSet = (xs: Float64Array[], ys: number[]) => {
-    let totalLoss = 0;
-    let correct = 0;
-    for (let s = 0; s < xs.length; s++) {
-      const x = xs[s];
-      for (let j = 0; j < hiddenDim; j++) {
-        let sum = b1[j];
-        for (let i = 0; i < inputDim; i++) {
-          sum += x[i] * w1[i * hiddenDim + j];
-        }
-        h1[j] = sum > 0 ? sum : 0;
-      }
-      for (let j = 0; j < hiddenDim; j++) {
-        let sum = b2[j];
-        for (let i = 0; i < hiddenDim; i++) {
-          sum += h1[i] * w2[i * hiddenDim + j];
-        }
-        h2[j] = sum > 0 ? sum : 0;
-      }
-      for (let k = 0; k < numClasses; k++) {
-        let sum = b3[k];
-        for (let j = 0; j < hiddenDim; j++) {
-          sum += h2[j] * w3[j * numClasses + k];
-        }
-        logits[k] = sum;
-      }
-      const probs = softmax(logits, 0, numClasses);
-      const target = ys[s];
-      totalLoss += -Math.log(Math.max(1e-12, probs[target]));
-      let pred = 0;
-      for (let k = 1; k < numClasses; k++) {
-        if (probs[k] > probs[pred]) pred = k;
-      }
-      if (pred === target) correct++;
-    }
-    return {
-      loss: totalLoss / Math.max(1, xs.length),
-      accuracy: correct / Math.max(1, xs.length),
-    };
-  };
-
-  const history: EpochMetric[] = [];
-  const trainOrder = xTrain.map((_, i) => i);
-  const keepScale = 1 / (1 - dropoutRate);
-
-  for (let epoch = 1; epoch <= epochs; epoch++) {
-    // Shuffle training order
-    for (let i = trainOrder.length - 1; i > 0; i--) {
-      const j = Math.floor(rng() * (i + 1));
-      const tmp = trainOrder[i];
-      trainOrder[i] = trainOrder[j];
-      trainOrder[j] = tmp;
-    }
-
-    let epochLoss = 0;
-    let epochCorrect = 0;
-
-    for (let bStart = 0; bStart < trainOrder.length; bStart += batchSize) {
-      const bEnd = Math.min(trainOrder.length, bStart + batchSize);
-      const curBatch = bEnd - bStart;
-
-      gw1.fill(0);
-      gb1.fill(0);
-      gw2.fill(0);
-      gb2.fill(0);
-      gw3.fill(0);
-      gb3.fill(0);
-
-      for (let bi = bStart; bi < bEnd; bi++) {
-        const sIdx = trainOrder[bi];
-        const x = xTrain[sIdx];
-        const target = yTrain[sIdx];
-
-        // Forward layer 1 + ReLU + Dropout(0.5)
-        for (let j = 0; j < hiddenDim; j++) {
-          let sum = b1[j];
-          for (let i = 0; i < inputDim; i++) {
-            sum += x[i] * w1[i * hiddenDim + j];
-          }
-          if (sum > 0) {
-            const keep = rng() >= dropoutRate ? keepScale : 0;
-            mask1[j] = keep;
-            h1[j] = sum * keep;
-          } else {
-            mask1[j] = 0;
-            h1[j] = 0;
-          }
-        }
-
-        // Forward layer 2 + ReLU + Dropout(0.5)
-        for (let j = 0; j < hiddenDim; j++) {
-          let sum = b2[j];
-          for (let i = 0; i < hiddenDim; i++) {
-            sum += h1[i] * w2[i * hiddenDim + j];
-          }
-          if (sum > 0) {
-            const keep = rng() >= dropoutRate ? keepScale : 0;
-            mask2[j] = keep;
-            h2[j] = sum * keep;
-          } else {
-            mask2[j] = 0;
-            h2[j] = 0;
-          }
-        }
-
-        // Forward output layer + softmax
-        for (let k = 0; k < numClasses; k++) {
-          let sum = b3[k];
-          for (let j = 0; j < hiddenDim; j++) {
-            sum += h2[j] * w3[j * numClasses + k];
-          }
-          logits[k] = sum;
-        }
-        const probs = softmax(logits, 0, numClasses);
-        epochLoss += -Math.log(Math.max(1e-12, probs[target]));
-
-        let pred = 0;
-        for (let k = 1; k < numClasses; k++) {
-          if (probs[k] > probs[pred]) pred = k;
-        }
-        if (pred === target) epochCorrect++;
-
-        // Backward output layer
-        for (let k = 0; k < numClasses; k++) {
-          const d = probs[k] - (k === target ? 1 : 0);
-          dLogits[k] = d;
-          gb3[k] += d;
-        }
-        for (let j = 0; j < hiddenDim; j++) {
-          const h2j = h2[j];
-          const base = j * numClasses;
-          let gSum = 0;
-          for (let k = 0; k < numClasses; k++) {
-            const dl = dLogits[k];
-            gw3[base + k] += h2j * dl;
-            gSum += dl * w3[base + k];
-          }
-          dh2[j] = gSum * mask2[j];
-        }
-
-        // Backward layer 2
-        for (let j = 0; j < hiddenDim; j++) {
-          gb2[j] += dh2[j];
-        }
-        for (let i = 0; i < hiddenDim; i++) {
-          const h1i = h1[i];
-          const base = i * hiddenDim;
-          let gSum = 0;
-          for (let j = 0; j < hiddenDim; j++) {
-            const d2 = dh2[j];
-            gw2[base + j] += h1i * d2;
-            gSum += d2 * w2[base + j];
-          }
-          dh1[i] = gSum * mask1[i];
-        }
-
-        // Backward layer 1
-        for (let j = 0; j < hiddenDim; j++) {
-          gb1[j] += dh1[j];
-        }
-        for (let i = 0; i < inputDim; i++) {
-          const xi = x[i];
-          const base = i * hiddenDim;
-          for (let j = 0; j < hiddenDim; j++) {
-            gw1[base + j] += xi * dh1[j];
-          }
-        }
-      }
-
-      const invBatch = 1 / curBatch;
-      for (let i = 0; i < gw1.length; i++) gw1[i] *= invBatch;
-      for (let i = 0; i < gb1.length; i++) gb1[i] *= invBatch;
-      for (let i = 0; i < gw2.length; i++) gw2[i] *= invBatch;
-      for (let i = 0; i < gb2.length; i++) gb2[i] *= invBatch;
-      for (let i = 0; i < gw3.length; i++) gw3[i] *= invBatch;
-      for (let i = 0; i < gb3.length; i++) gb3[i] *= invBatch;
-
-      adamStep++;
-      adamUpdate(w1, gw1, aW1, adamStep);
-      adamUpdate(b1, gb1, aB1, adamStep);
-      adamUpdate(w2, gw2, aW2, adamStep);
-      adamUpdate(b2, gb2, aB2, adamStep);
-      adamUpdate(w3, gw3, aW3, adamStep);
-      adamUpdate(b3, gb3, aB3, adamStep);
-    }
-
-    const valEval = evaluateSet(xTest, yTest);
-    const trainLoss = epochLoss / Math.max(1, xTrain.length);
-    const trainAcc = epochCorrect / Math.max(1, xTrain.length);
-
-    if (valEval.loss < bestValLoss) {
-      bestValLoss = valEval.loss;
-      bestEpoch = epoch;
-      bestW1 = new Float64Array(w1);
-      bestB1 = new Float64Array(b1);
-      bestW2 = new Float64Array(w2);
-      bestB2 = new Float64Array(b2);
-      bestW3 = new Float64Array(w3);
-      bestB3 = new Float64Array(b3);
-    }
-
-    history.push({
-      epoch,
-      loss: Number(trainLoss.toFixed(4)),
-      accuracy: Number(trainAcc.toFixed(4)),
-      valLoss: Number(valEval.loss.toFixed(4)),
-      valAccuracy: Number(valEval.accuracy.toFixed(4)),
+  const layerDims = [inputDim, ...spec.hiddenDims, numClasses];
+  const layers: DenseLayerWeights[] = [];
+  for (let l = 0; l < layerDims.length - 1; l++) {
+    const inDim = layerDims[l];
+    const outDim = layerDims[l + 1];
+    const dropout = l < spec.dropouts.length ? spec.dropouts[l] : 0;
+    layers.push({
+      inDim,
+      outDim,
+      dropout,
+      w: glorotUniform(inDim, outDim, rng),
+      b: new Float64Array(outDim),
     });
   }
 
-  // Restore best checkpoint weights
-  w1 = bestW1;
-  b1 = bestB1;
-  w2 = bestW2;
-  b2 = bestB2;
-  w3 = bestW3;
-  b3 = bestB3;
+  const bestLayers = layers.map((l) => ({
+    ...l,
+    w: new Float64Array(l.w),
+    b: new Float64Array(l.b),
+  }));
 
-  const finalTrain = evaluateSet(xTrain, yTrain);
-  const finalTest = evaluateSet(xTest, yTest);
+  const adamStates = layers.map((l) => ({
+    mw: new Float64Array(l.w.length),
+    vw: new Float64Array(l.w.length),
+    mb: new Float64Array(l.b.length),
+    vb: new Float64Array(l.b.length),
+  }));
 
-  // Per-class metrics and confusion matrix on test split
-  const confusionMatrix: number[][] = Array.from({ length: numClasses }, () =>
-    Array.from({ length: numClasses }, () => 0)
-  );
-  const classTotals = new Array(numClasses).fill(0);
-  const classCorrect = new Array(numClasses).fill(0);
+  const grads = layers.map((l) => ({
+    gw: new Float64Array(l.w.length),
+    gb: new Float64Array(l.b.length),
+  }));
 
-  for (let s = 0; s < xTest.length; s++) {
-    const x = xTest[s];
-    for (let j = 0; j < hiddenDim; j++) {
-      let sum = b1[j];
-      for (let i = 0; i < inputDim; i++) sum += x[i] * w1[i * hiddenDim + j];
-      h1[j] = sum > 0 ? sum : 0;
+  const activations = layers.map((l) => new Float64Array(l.outDim));
+  const masks = layers.map((l) => new Float64Array(l.outDim));
+  const deltas = layers.map((l) => new Float64Array(l.outDim));
+
+  return {
+    datasetId,
+    spec,
+    epochs,
+    batchSize,
+    learningRate,
+    startTime,
+    rng,
+    classes,
+    inputDim,
+    featureMean,
+    featureStd,
+    xTrain,
+    yTrain,
+    xTest,
+    yTest,
+    layers,
+    bestLayers,
+    bestValLoss: Infinity,
+    bestEpoch: 1,
+    adamStates,
+    grads,
+    activations,
+    masks,
+    deltas,
+    trainOrder: xTrain.map((_, i) => i),
+    adamStep: 0,
+    history: [],
+  };
+}
+
+function forwardInference(
+  layers: DenseLayerWeights[],
+  x: Float64Array,
+  activations: Float64Array[]
+): Float64Array {
+  let prev = x;
+  for (let l = 0; l < layers.length; l++) {
+    const layer = layers[l];
+    const out = activations[l];
+    const isLast = l === layers.length - 1;
+    for (let j = 0; j < layer.outDim; j++) {
+      let sum = layer.b[j];
+      for (let i = 0; i < layer.inDim; i++) {
+        sum += prev[i] * layer.w[i * layer.outDim + j];
+      }
+      out[j] = isLast ? sum : sum > 0 ? sum : 0;
     }
-    for (let j = 0; j < hiddenDim; j++) {
-      let sum = b2[j];
-      for (let i = 0; i < hiddenDim; i++) sum += h1[i] * w2[i * hiddenDim + j];
-      h2[j] = sum > 0 ? sum : 0;
-    }
-    for (let k = 0; k < numClasses; k++) {
-      let sum = b3[k];
-      for (let j = 0; j < hiddenDim; j++) sum += h2[j] * w3[j * numClasses + k];
-      logits[k] = sum;
-    }
-    const probs = softmax(logits, 0, numClasses);
+    prev = out;
+  }
+  const lastIdx = layers.length - 1;
+  return softmax(activations[lastIdx], layers[lastIdx].outDim);
+}
+
+function evaluateSet(
+  layers: DenseLayerWeights[],
+  xs: Float64Array[],
+  ys: number[],
+  activations: Float64Array[]
+): { loss: number; accuracy: number } {
+  const numClasses = layers[layers.length - 1].outDim;
+  let totalLoss = 0;
+  let correct = 0;
+  for (let s = 0; s < xs.length; s++) {
+    const probs = forwardInference(layers, xs[s], activations);
+    const target = ys[s];
+    totalLoss += -Math.log(Math.max(1e-12, probs[target]));
     let pred = 0;
     for (let k = 1; k < numClasses; k++) {
       if (probs[k] > probs[pred]) pred = k;
     }
-    const target = yTest[s];
-    confusionMatrix[target][pred]++;
-    classTotals[target]++;
-    if (pred === target) classCorrect[target]++;
+    if (pred === target) correct++;
+  }
+  return {
+    loss: totalLoss / Math.max(1, xs.length),
+    accuracy: correct / Math.max(1, xs.length),
+  };
+}
+
+function runSingleEpoch(ctx: TrainingContext, epoch: number): EpochMetric {
+  const {
+    rng,
+    xTrain,
+    yTrain,
+    xTest,
+    yTest,
+    layers,
+    bestLayers,
+    adamStates,
+    grads,
+    activations,
+    masks,
+    deltas,
+    trainOrder,
+    batchSize,
+    learningRate,
+  } = ctx;
+
+  const numLayers = layers.length;
+  const numClasses = layers[numLayers - 1].outDim;
+  const beta1 = 0.9;
+  const beta2 = 0.999;
+  const eps = 1e-7;
+
+  for (let i = trainOrder.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = trainOrder[i];
+    trainOrder[i] = trainOrder[j];
+    trainOrder[j] = tmp;
   }
 
-  const perClassMetrics: ClassMetric[] = classes.map((className, idx) => ({
-    className,
-    total: classTotals[idx],
-    correct: classCorrect[idx],
-    accuracy: classTotals[idx] > 0 ? Number((classCorrect[idx] / classTotals[idx]).toFixed(4)) : 0,
-  }));
+  let epochLoss = 0;
+  let epochCorrect = 0;
 
-  const layer1Params = inputDim * hiddenDim + hiddenDim; // 10,496
-  const layer2Params = hiddenDim * hiddenDim + hiddenDim; // 65,792
-  const layer3Params = hiddenDim * numClasses + numClasses; // 1,285 (for 5 classes)
+  for (let bStart = 0; bStart < trainOrder.length; bStart += batchSize) {
+    const bEnd = Math.min(trainOrder.length, bStart + batchSize);
+    const curBatch = bEnd - bStart;
 
-  const architecture: ModelArchitectureLayer[] = [
-    { name: 'dense_1', type: 'Dense', outputShape: `(None, ${hiddenDim})`, params: layer1Params, activation: 'relu' },
-    { name: 'dropout_1', type: 'Dropout', outputShape: `(None, ${hiddenDim})`, params: 0, rate: dropoutRate },
-    { name: 'dense_2', type: 'Dense', outputShape: `(None, ${hiddenDim})`, params: layer2Params, activation: 'relu' },
-    { name: 'dropout_2', type: 'Dropout', outputShape: `(None, ${hiddenDim})`, params: 0, rate: dropoutRate },
-    { name: 'dense_3', type: 'Dense', outputShape: `(None, ${numClasses})`, params: layer3Params, activation: 'softmax' },
-  ];
+    for (let l = 0; l < numLayers; l++) {
+      grads[l].gw.fill(0);
+      grads[l].gb.fill(0);
+    }
+
+    for (let bi = bStart; bi < bEnd; bi++) {
+      const sIdx = trainOrder[bi];
+      const x = xTrain[sIdx];
+      const target = yTrain[sIdx];
+
+      // Forward pass with ReLU + Inverted Dropout on hidden layers
+      let prevInput = x;
+      for (let l = 0; l < numLayers; l++) {
+        const layer = layers[l];
+        const act = activations[l];
+        const mask = masks[l];
+        const isLast = l === numLayers - 1;
+        const keepScale = layer.dropout > 0 ? 1 / (1 - layer.dropout) : 1;
+
+        for (let j = 0; j < layer.outDim; j++) {
+          let sum = layer.b[j];
+          for (let i = 0; i < layer.inDim; i++) {
+            sum += prevInput[i] * layer.w[i * layer.outDim + j];
+          }
+          if (isLast) {
+            act[j] = sum;
+            mask[j] = 1;
+          } else if (sum > 0) {
+            const keep = layer.dropout > 0 ? (rng() >= layer.dropout ? keepScale : 0) : 1;
+            mask[j] = keep;
+            act[j] = sum * keep;
+          } else {
+            mask[j] = 0;
+            act[j] = 0;
+          }
+        }
+        prevInput = act;
+      }
+
+      const probs = softmax(activations[numLayers - 1], numClasses);
+      epochLoss += -Math.log(Math.max(1e-12, probs[target]));
+
+      let pred = 0;
+      for (let k = 1; k < numClasses; k++) {
+        if (probs[k] > probs[pred]) pred = k;
+      }
+      if (pred === target) epochCorrect++;
+
+      // Output gradient
+      const outDelta = deltas[numLayers - 1];
+      for (let k = 0; k < numClasses; k++) {
+        outDelta[k] = probs[k] - (k === target ? 1 : 0);
+      }
+
+      // Backprop through all layers
+      for (let l = numLayers - 1; l >= 0; l--) {
+        const layer = layers[l];
+        const delta = deltas[l];
+        const layerInput = l === 0 ? x : activations[l - 1];
+        const gb = grads[l].gb;
+        const gw = grads[l].gw;
+
+        for (let j = 0; j < layer.outDim; j++) {
+          gb[j] += delta[j];
+        }
+
+        if (l > 0) {
+          const prevDelta = deltas[l - 1];
+          const prevMask = masks[l - 1];
+          for (let i = 0; i < layer.inDim; i++) {
+            const inVal = layerInput[i];
+            const base = i * layer.outDim;
+            let gSum = 0;
+            for (let j = 0; j < layer.outDim; j++) {
+              const dj = delta[j];
+              gw[base + j] += inVal * dj;
+              gSum += dj * layer.w[base + j];
+            }
+            prevDelta[i] = gSum * prevMask[i];
+          }
+        } else {
+          for (let i = 0; i < layer.inDim; i++) {
+            const inVal = layerInput[i];
+            const base = i * layer.outDim;
+            for (let j = 0; j < layer.outDim; j++) {
+              gw[base + j] += inVal * delta[j];
+            }
+          }
+        }
+      }
+    }
+
+    // Adam optimizer step
+    const invBatch = 1 / curBatch;
+    ctx.adamStep++;
+    const b1Pow = 1 - Math.pow(beta1, ctx.adamStep);
+    const b2Pow = 1 - Math.pow(beta2, ctx.adamStep);
+
+    for (let l = 0; l < numLayers; l++) {
+      const layer = layers[l];
+      const st = adamStates[l];
+      const g = grads[l];
+
+      for (let i = 0; i < layer.w.length; i++) {
+        const grad = g.gw[i] * invBatch;
+        st.mw[i] = beta1 * st.mw[i] + (1 - beta1) * grad;
+        st.vw[i] = beta2 * st.vw[i] + (1 - beta2) * grad * grad;
+        const mHat = st.mw[i] / b1Pow;
+        const vHat = st.vw[i] / b2Pow;
+        layer.w[i] -= (learningRate * mHat) / (Math.sqrt(vHat) + eps);
+      }
+      for (let i = 0; i < layer.b.length; i++) {
+        const grad = g.gb[i] * invBatch;
+        st.mb[i] = beta1 * st.mb[i] + (1 - beta1) * grad;
+        st.vb[i] = beta2 * st.vb[i] + (1 - beta2) * grad * grad;
+        const mHat = st.mb[i] / b1Pow;
+        const vHat = st.vb[i] / b2Pow;
+        layer.b[i] -= (learningRate * mHat) / (Math.sqrt(vHat) + eps);
+      }
+    }
+  }
+
+  const valEval = evaluateSet(layers, xTest, yTest, activations);
+  const trainLoss = epochLoss / Math.max(1, xTrain.length);
+  const trainAcc = epochCorrect / Math.max(1, xTrain.length);
+
+  if (valEval.loss < ctx.bestValLoss) {
+    ctx.bestValLoss = valEval.loss;
+    ctx.bestEpoch = epoch;
+    for (let l = 0; l < numLayers; l++) {
+      bestLayers[l].w.set(layers[l].w);
+      bestLayers[l].b.set(layers[l].b);
+    }
+  }
+
+  const metric: EpochMetric = {
+    epoch,
+    loss: Number(trainLoss.toFixed(4)),
+    accuracy: Number(trainAcc.toFixed(4)),
+    valLoss: Number(valEval.loss.toFixed(4)),
+    valAccuracy: Number(valEval.accuracy.toFixed(4)),
+  };
+  ctx.history.push(metric);
+  return metric;
+}
+
+function finalizeModel(ctx: TrainingContext): TrainedMlpModel {
+  const {
+    datasetId,
+    spec,
+    classes,
+    inputDim,
+    learningRate,
+    batchSize,
+    featureMean,
+    featureStd,
+    xTrain,
+    yTrain,
+    xTest,
+    yTest,
+    bestLayers,
+    bestEpoch,
+    activations,
+    history,
+    startTime,
+  } = ctx;
+
+  const numClasses = classes.length;
+  const finalTrain = evaluateSet(bestLayers, xTrain, yTrain, activations);
+  const finalTest = evaluateSet(bestLayers, xTest, yTest, activations);
+
+  const confusionMatrix: number[][] = Array.from({ length: numClasses }, () =>
+    Array.from({ length: numClasses }, () => 0)
+  );
+
+  for (let s = 0; s < xTest.length; s++) {
+    const probs = forwardInference(bestLayers, xTest[s], activations);
+    let pred = 0;
+    for (let k = 1; k < numClasses; k++) {
+      if (probs[k] > probs[pred]) pred = k;
+    }
+    confusionMatrix[yTest[s]][pred]++;
+  }
+
+  const { perClassMetrics, macroPrecision, macroRecall, macroF1, weightedF1 } =
+    computeClassificationMetrics(classes, confusionMatrix);
+
+  const architecture: ModelArchitectureLayer[] = [];
+  let totalParams = 0;
+  bestLayers.forEach((layer, idx) => {
+    const params = layer.inDim * layer.outDim + layer.outDim;
+    totalParams += params;
+    const isLast = idx === bestLayers.length - 1;
+    architecture.push({
+      name: `dense_${idx + 1}`,
+      type: 'Dense',
+      outputShape: `(None, ${layer.outDim})`,
+      params,
+      activation: isLast ? 'softmax' : 'relu',
+    });
+    if (!isLast && layer.dropout > 0) {
+      architecture.push({
+        name: `dropout_${idx + 1}`,
+        type: 'Dropout',
+        outputShape: `(None, ${layer.outDim})`,
+        params: 0,
+        rate: layer.dropout,
+      });
+    }
+  });
 
   return {
     datasetId,
+    architectureId: spec.id,
+    architectureName: spec.name,
     classes,
     inputDim,
-    hiddenDim,
-    totalParams: layer1Params + layer2Params + layer3Params,
+    hiddenDim: spec.hiddenDims[0],
+    learningRate,
+    batchSize,
+    totalParams,
     trainSamples: xTrain.length,
     testSamples: xTest.length,
-    epochsTrained: epochs,
+    epochsTrained: history.length,
     bestEpoch,
     trainAccuracy: Number(finalTrain.accuracy.toFixed(4)),
     testAccuracy: Number(finalTest.accuracy.toFixed(4)),
+    finalTrainLoss: Number(finalTrain.loss.toFixed(4)),
+    finalTestLoss: Number(finalTest.loss.toFixed(4)),
+    macroPrecision,
+    macroRecall,
+    macroF1,
+    weightedF1,
     durationMs: Date.now() - startTime,
     history,
     perClassMetrics,
@@ -536,54 +720,58 @@ export function trainMlpClassifier(
     architecture,
     featureMean,
     featureStd,
-    w1,
-    b1,
-    w2,
-    b2,
-    w3,
-    b3,
+    layers: bestLayers,
   };
 }
 
-export function predictWithMlp(model: TrainedMlpModel, mfcc: number[]): PredictionResult {
-  const { inputDim, hiddenDim, classes, featureMean, featureStd, w1, b1, w2, b2, w3, b3 } = model;
-  const numClasses = classes.length;
+export function trainMlpClassifier(
+  datasetId: DatasetId,
+  samples: MlpSample[],
+  options: TrainingOptions = {}
+): TrainedMlpModel {
+  const ctx = initTrainingContext(datasetId, samples, options);
+  for (let epoch = 1; epoch <= ctx.epochs; epoch++) {
+    runSingleEpoch(ctx, epoch);
+  }
+  return finalizeModel(ctx);
+}
 
+export async function trainMlpClassifierAsync(
+  datasetId: DatasetId,
+  samples: MlpSample[],
+  options: TrainingOptions,
+  callbacks: {
+    onEpoch?: (metric: EpochMetric, totalEpochs: number) => void;
+    shouldStop?: () => boolean;
+  } = {}
+): Promise<{ model: TrainedMlpModel; stoppedEarly: boolean }> {
+  const ctx = initTrainingContext(datasetId, samples, options);
+  let stoppedEarly = false;
+
+  for (let epoch = 1; epoch <= ctx.epochs; epoch++) {
+    if (callbacks.shouldStop?.()) {
+      stoppedEarly = true;
+      break;
+    }
+    const metric = runSingleEpoch(ctx, epoch);
+    callbacks.onEpoch?.(metric, ctx.epochs);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
+
+  return { model: finalizeModel(ctx), stoppedEarly };
+}
+
+export function predictWithMlp(model: TrainedMlpModel, mfcc: number[]): PredictionResult {
+  const { inputDim, classes, featureMean, featureStd, layers } = model;
   const x = new Float64Array(inputDim);
   for (let d = 0; d < inputDim; d++) {
     x[d] = ((mfcc[d] ?? 0) - featureMean[d]) / featureStd[d];
   }
 
-  const h1 = new Float64Array(hiddenDim);
-  for (let j = 0; j < hiddenDim; j++) {
-    let sum = b1[j];
-    for (let i = 0; i < inputDim; i++) {
-      sum += x[i] * w1[i * hiddenDim + j];
-    }
-    h1[j] = sum > 0 ? sum : 0;
-  }
-
-  const h2 = new Float64Array(hiddenDim);
-  for (let j = 0; j < hiddenDim; j++) {
-    let sum = b2[j];
-    for (let i = 0; i < hiddenDim; i++) {
-      sum += h1[i] * w2[i * hiddenDim + j];
-    }
-    h2[j] = sum > 0 ? sum : 0;
-  }
-
-  const logits = new Float64Array(numClasses);
-  for (let k = 0; k < numClasses; k++) {
-    let sum = b3[k];
-    for (let j = 0; j < hiddenDim; j++) {
-      sum += h2[j] * w3[j * numClasses + k];
-    }
-    logits[k] = sum;
-  }
-
-  const probs = softmax(logits, 0, numClasses);
+  const activations = layers.map((l) => new Float64Array(l.outDim));
+  const probs = forwardInference(layers, x, activations);
   let bestIdx = 0;
-  for (let k = 1; k < numClasses; k++) {
+  for (let k = 1; k < classes.length; k++) {
     if (probs[k] > probs[bestIdx]) bestIdx = k;
   }
 

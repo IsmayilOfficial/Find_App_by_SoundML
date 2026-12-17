@@ -1,904 +1,491 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Sidebar } from './components/layout/Sidebar';
+import { TopBar } from './components/layout/TopBar';
+import { CommandPalette } from './components/layout/CommandPalette';
+import { DashboardView } from './views/DashboardView';
+import { AudioStudioView } from './views/AudioStudioView';
+import { MlLabView } from './views/MlLabView';
+import { DatasetExplorerView } from './views/DatasetExplorerView';
+import { AiAnalystView } from './views/AiAnalystView';
+import { ReportsView } from './views/ReportsView';
+import { useTheme } from './hooks/useTheme';
 import {
-  Activity,
-  AudioLines,
-  Brain,
-  Database,
-  FileAudio,
-  Layers,
-  Mic,
-  Play,
-  RefreshCw,
-  Square,
-  Upload,
-} from 'lucide-react';
-import { MfccChart, TrainingCurveChart, WaveformChart } from './components/Charts';
+  deleteExperimentRequest,
+  fetchActivityFeed,
+  fetchDatasetOverview,
+  fetchDiagnosticReport,
+  fetchExperiments,
+  fetchPredictionHistory,
+  fetchTestFiles,
+  fetchTrainingJobStatus,
+  predictFromFile,
+  predictFromWavBase64,
+  resetModelRequest,
+  saveExperimentSnapshot,
+  startAsyncTrainingJob,
+  stopTrainingJobRequest,
+} from './services/api';
 import type {
+  ActivityEvent,
   DatasetId,
   DatasetOverview,
+  DiagnosticReport,
+  ExperimentRecord,
   InspectedSample,
+  ModelArchitectureId,
+  NavRoute,
+  PredictionHistoryEntry,
   PredictionResult,
   TestFileEntry,
+  TrainingJobStatus,
 } from './types';
-import { blobToBase64, encodeFloat32ToWavBlob } from './utils/wavRecorder';
 
-type ActiveTab = 'predict' | 'model' | 'dataset';
+function DashboardSkeleton() {
+  return (
+    <div className="space-y-6 animate-pulse">
+      <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 2xl:grid-cols-6 gap-4">
+        {Array.from({ length: 6 }).map((_, idx) => (
+          <div
+            key={idx}
+            className="h-28 rounded-xl border border-slate-200 dark:border-white/[0.06] bg-white dark:bg-[#12151C]"
+          />
+        ))}
+      </div>
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-5">
+        {Array.from({ length: 3 }).map((_, idx) => (
+          <div
+            key={idx}
+            className="h-64 rounded-xl border border-slate-200 dark:border-white/[0.06] bg-white dark:bg-[#12151C]"
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
 
 export function App() {
+  const { theme, toggleTheme } = useTheme();
+  const [activeRoute, setActiveRoute] = useState<NavRoute>('dashboard');
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+  const [commandOpen, setCommandOpen] = useState(false);
+
   const [datasetId, setDatasetId] = useState<DatasetId>('datasetM2');
-  const [activeTab, setActiveTab] = useState<ActiveTab>('predict');
   const [overview, setOverview] = useState<DatasetOverview | null>(null);
   const [testFiles, setTestFiles] = useState<TestFileEntry[]>([]);
-  const [selectedPath, setSelectedPath] = useState<string>('whatsappTest.wav');
-  const [uploadedAudioUrl, setUploadedAudioUrl] = useState<string | null>(null);
-  const [inspected, setInspected] = useState<InspectedSample | null>(null);
-  const [prediction, setPrediction] = useState<PredictionResult | null>(null);
+  const [experiments, setExperiments] = useState<ExperimentRecord[]>([]);
+  const [predictionHistory, setPredictionHistory] = useState<PredictionHistoryEntry[]>([]);
+  const [activityEvents, setActivityEvents] = useState<ActivityEvent[]>([]);
 
-  const [loadingDataset, setLoadingDataset] = useState(false);
+  const [activeSample, setActiveSample] = useState<InspectedSample | null>(null);
+  const [activePrediction, setActivePrediction] = useState<PredictionResult | null>(null);
+  const [activeAudioUrl, setActiveAudioUrl] = useState<string | null>(null);
+  const [lastSampleInput, setLastSampleInput] = useState<
+    { type: 'file'; path: string } | { type: 'base64'; fileName: string; wavBase64: string; url: string; source: 'upload' | 'microphone' } | null
+  >(null);
+
+  const [trainingJob, setTrainingJob] = useState<TrainingJobStatus | null>(null);
+  const [diagnostic, setDiagnostic] = useState<DiagnosticReport | null>(null);
+  const [selectedAnalystExpId, setSelectedAnalystExpId] = useState('');
+  const [loading, setLoading] = useState(true);
   const [predicting, setPredicting] = useState(false);
-  const [training, setTraining] = useState(false);
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [analystLoading, setAnalystLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [studioError, setStudioError] = useState<string | null>(null);
 
-  // Retrain hyperparameters
-  const [epochsInput, setEpochsInput] = useState<number>(120);
-  const [batchSizeInput, setBatchSizeInput] = useState<number>(32);
-  const [lrInput, setLrInput] = useState<number>(0.0025);
+  const pollTimerRef = useRef<number | null>(null);
 
-  // Dataset table filters
-  const [classFilter, setClassFilter] = useState<string>('ALL');
-  const [searchTerm, setSearchTerm] = useState<string>('');
-
-  // Mic recording state
-  const [recording, setRecording] = useState(false);
-  const recorderRef = useRef<{
-    stream: MediaStream;
-    context: AudioContext;
-    processor: ScriptProcessorNode;
-    chunks: Float32Array[];
-  } | null>(null);
-
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-
-  // Load standalone test files once
+  // Global Cmd/Ctrl+K shortcut
   useEffect(() => {
-    fetch('/api/test-files')
-      .then((res) => res.json())
-      .then((data) => {
-        if (Array.isArray(data.files)) {
-          setTestFiles(data.files);
-        }
-      })
-      .catch((err) => setErrorMsg(err.message));
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
-  // Load dataset overview & default model when datasetId changes
+  const refreshSharedFeeds = useCallback(async (ds: DatasetId) => {
+    try {
+      const [exps, hist, act] = await Promise.all([
+        fetchExperiments(),
+        fetchPredictionHistory(ds),
+        fetchActivityFeed(),
+      ]);
+      setExperiments(exps.experiments);
+      setPredictionHistory(hist.history);
+      setActivityEvents(act.events);
+    } catch {
+      // Ignore background feed error
+    }
+  }, []);
+
+  const refreshDiagnostics = useCallback(
+    async (
+      ds: DatasetId,
+      expId = selectedAnalystExpId,
+      sampleOverride = activeSample,
+      predOverride = activePrediction
+    ) => {
+      setAnalystLoading(true);
+      try {
+        const rep = await fetchDiagnosticReport({
+          datasetId: ds,
+          experimentId: expId || undefined,
+          latestSample: sampleOverride
+            ? { fileName: sampleOverride.fileName, properties: sampleOverride.properties }
+            : null,
+          latestPrediction: predOverride,
+        });
+        setDiagnostic(rep);
+      } catch {
+        // Ignore non-fatal analyst errors
+      } finally {
+        setAnalystLoading(false);
+      }
+    },
+    [activePrediction, activeSample, selectedAnalystExpId]
+  );
+
+  // Load dataset overview + standalone test files
   useEffect(() => {
     let cancelled = false;
-    setLoadingDataset(true);
-    setErrorMsg(null);
-    setClassFilter('ALL');
-    setSearchTerm('');
+    setLoading(true);
+    setError(null);
+    setSelectedAnalystExpId('');
 
-    fetch(`/api/datasets/${datasetId}`)
-      .then(async (res) => {
-        const json = await res.json();
-        if (!res.ok) throw new Error(json.error || 'Failed to load dataset');
-        return json as DatasetOverview;
-      })
-      .then((data) => {
+    Promise.all([
+      fetchDatasetOverview(datasetId),
+      fetchTestFiles(),
+      fetchExperiments(),
+      fetchPredictionHistory(datasetId),
+      fetchActivityFeed(),
+    ])
+      .then(([dsOverview, tfRes, expRes, histRes, actRes]) => {
         if (cancelled) return;
-        setOverview(data);
-        setEpochsInput(data.model.epochsTrained);
-        const defaultFile = datasetId === 'datasetM2' ? 'whatsappTest.wav' : 'alibaba4.wav';
-        setSelectedPath(defaultFile);
-        setUploadedAudioUrl(null);
-        return runPredictFile(datasetId, defaultFile);
+        setOverview(dsOverview);
+        setTestFiles(tfRes.files);
+        setExperiments(expRes.experiments);
+        setPredictionHistory(histRes.history);
+        setActivityEvents(actRes.events);
+
+        // Auto-inspect & classify a default standalone clip if none selected yet
+        const defaultClip = tfRes.files[0];
+        if (!lastSampleInput && defaultClip) {
+          void predictFromFile(datasetId, defaultClip.relativePath).then((res) => {
+            if (cancelled) return;
+            setActiveSample(res.sample);
+            setActivePrediction(res.prediction);
+            setActiveAudioUrl(`/api/audio?path=${encodeURIComponent(defaultClip.relativePath)}`);
+            setLastSampleInput({ type: 'file', path: defaultClip.relativePath });
+            void refreshSharedFeeds(datasetId);
+          });
+        } else if (lastSampleInput) {
+          // Re-classify active audio against newly selected dataset model
+          if (lastSampleInput.type === 'file') {
+            void predictFromFile(datasetId, lastSampleInput.path).then((res) => {
+              if (cancelled) return;
+              setActiveSample(res.sample);
+              setActivePrediction(res.prediction);
+              void refreshSharedFeeds(datasetId);
+            });
+          } else {
+            void predictFromWavBase64(
+              datasetId,
+              lastSampleInput.fileName,
+              lastSampleInput.wavBase64,
+              lastSampleInput.source
+            ).then((res) => {
+              if (cancelled) return;
+              setActiveSample(res.sample);
+              setActivePrediction(res.prediction);
+              void refreshSharedFeeds(datasetId);
+            });
+          }
+        }
       })
       .catch((err) => {
-        if (!cancelled) setErrorMsg(err instanceof Error ? err.message : 'Error loading dataset');
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : 'Failed to load workspace data');
+        }
       })
       .finally(() => {
-        if (!cancelled) setLoadingDataset(false);
+        if (!cancelled) setLoading(false);
       });
 
     return () => {
       cancelled = true;
     };
-  }, [datasetId]);
+  }, [datasetId]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  async function runPredictFile(targetDataset: DatasetId, relPath: string) {
+  // Keep diagnostic report updated when overview or active prediction changes
+  useEffect(() => {
+    if (overview) {
+      void refreshDiagnostics(overview.datasetId, selectedAnalystExpId, activeSample, activePrediction);
+    }
+  }, [overview?.model.testAccuracy, overview?.model.epochsTrained, overview?.datasetId, selectedAnalystExpId, activePrediction]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Cleanup polling interval on unmount
+  useEffect(() => {
+    return () => {
+      if (pollTimerRef.current !== null) {
+        window.clearInterval(pollTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handlePredictFile = async (relativePath: string) => {
     setPredicting(true);
-    setErrorMsg(null);
+    setStudioError(null);
     try {
-      const res = await fetch('/api/predict', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ datasetId: targetDataset, filePath: relPath }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Prediction failed');
-      setInspected(data.sample);
-      setPrediction(data.prediction);
+      const res = await predictFromFile(datasetId, relativePath);
+      setActiveSample(res.sample);
+      setActivePrediction(res.prediction);
+      setActiveAudioUrl(`/api/audio?path=${encodeURIComponent(relativePath)}`);
+      setLastSampleInput({ type: 'file', path: relativePath });
+      void refreshSharedFeeds(datasetId);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Prediction failed');
+      setStudioError(err instanceof Error ? err.message : 'Failed to classify audio file');
     } finally {
       setPredicting(false);
     }
-  }
+  };
 
-  async function runPredictWavBlob(fileName: string, blob: Blob) {
+  const handlePredictWavBase64 = async (
+    fileName: string,
+    wavBase64: string,
+    previewUrl: string,
+    source: 'upload' | 'microphone'
+  ) => {
     setPredicting(true);
-    setErrorMsg(null);
+    setStudioError(null);
     try {
-      const wavBase64 = await blobToBase64(blob);
-      const localUrl = URL.createObjectURL(blob);
-      setUploadedAudioUrl((prev) => {
-        if (prev) URL.revokeObjectURL(prev);
-        return localUrl;
-      });
-      setSelectedPath('');
-
-      const res = await fetch('/api/predict', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ datasetId, wavBase64, fileName }),
-      });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Prediction failed');
-      setInspected(data.sample);
-      setPrediction(data.prediction);
+      const res = await predictFromWavBase64(datasetId, fileName, wavBase64, source);
+      setActiveSample(res.sample);
+      setActivePrediction(res.prediction);
+      setActiveAudioUrl(previewUrl);
+      setLastSampleInput({ type: 'base64', fileName, wavBase64, url: previewUrl, source });
+      void refreshSharedFeeds(datasetId);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to classify audio');
+      setStudioError(err instanceof Error ? err.message : 'Audio classification failed');
     } finally {
       setPredicting(false);
     }
-  }
+  };
 
-  async function handleFileUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    await runPredictWavBlob(file.name, file);
-    e.target.value = '';
-  }
-
-  async function startRecording() {
-    setErrorMsg(null);
-    try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      const context = new AudioContext();
-      const source = context.createMediaStreamSource(stream);
-      const processor = context.createScriptProcessor(4096, 1, 1);
-      const chunks: Float32Array[] = [];
-
-      processor.onaudioprocess = (ev) => {
-        const input = ev.inputBuffer.getChannelData(0);
-        chunks.push(new Float32Array(input));
-      };
-
-      source.connect(processor);
-      processor.connect(context.destination);
-
-      recorderRef.current = { stream, context, processor, chunks };
-      setRecording(true);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Microphone access denied');
-    }
-  }
-
-  async function stopRecording() {
-    const rec = recorderRef.current;
-    if (!rec) return;
-    recorderRef.current = null;
-    setRecording(false);
-
-    rec.processor.disconnect();
-    rec.stream.getTracks().forEach((t) => t.stop());
-    const sampleRate = rec.context.sampleRate;
-    await rec.context.close();
-
-    const totalLen = rec.chunks.reduce((acc, c) => acc + c.length, 0);
-    const merged = new Float32Array(totalLen);
-    let offset = 0;
-    for (const chunk of rec.chunks) {
-      merged.set(chunk, offset);
-      offset += chunk.length;
+  const handleStartTraining = async (config: {
+    epochs: number;
+    batchSize: number;
+    learningRate: number;
+    architectureId: ModelArchitectureId;
+    experimentName?: string;
+  }) => {
+    if (pollTimerRef.current !== null) {
+      window.clearInterval(pollTimerRef.current);
+      pollTimerRef.current = null;
     }
 
-    const wavBlob = encodeFloat32ToWavBlob(merged, sampleRate);
-    await runPredictWavBlob('mic-recording.wav', wavBlob);
-  }
-
-  async function handleRetrain(e: React.FormEvent) {
-    e.preventDefault();
-    setTraining(true);
-    setErrorMsg(null);
     try {
-      const res = await fetch('/api/train', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          datasetId,
-          epochs: epochsInput,
-          batchSize: batchSizeInput,
-          learningRate: lrInput,
-        }),
+      const initialJob = await startAsyncTrainingJob({
+        datasetId,
+        ...config,
       });
-      const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Training failed');
-      setOverview((prev) => (prev ? { ...prev, model: data.model } : prev));
-      if (selectedPath) {
-        await runPredictFile(datasetId, selectedPath);
-      }
+      setTrainingJob(initialJob);
+
+      pollTimerRef.current = window.setInterval(async () => {
+        try {
+          const status = await fetchTrainingJobStatus(initialJob.jobId);
+          setTrainingJob(status);
+          if (status.status !== 'running') {
+            if (pollTimerRef.current !== null) {
+              window.clearInterval(pollTimerRef.current);
+              pollTimerRef.current = null;
+            }
+            if (status.model) {
+              setOverview((prev) => (prev ? { ...prev, model: status.model! } : prev));
+            }
+            void refreshSharedFeeds(datasetId);
+          }
+        } catch {
+          if (pollTimerRef.current !== null) {
+            window.clearInterval(pollTimerRef.current);
+            pollTimerRef.current = null;
+          }
+        }
+      }, 250);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Training failed');
-    } finally {
-      setTraining(false);
+      setError(err instanceof Error ? err.message : 'Failed to start training');
     }
-  }
+  };
 
-  const audioPlayerSrc = useMemo(() => {
-    if (uploadedAudioUrl) return uploadedAudioUrl;
-    if (selectedPath) return `/api/audio?path=${encodeURIComponent(selectedPath)}`;
-    return '';
-  }, [uploadedAudioUrl, selectedPath]);
+  const handleStopTraining = async () => {
+    if (!trainingJob || trainingJob.status !== 'running') return;
+    try {
+      const updated = await stopTrainingJobRequest(trainingJob.jobId);
+      setTrainingJob(updated);
+    } catch {
+      // Ignore stop race condition
+    }
+  };
 
-  const filteredRows = useMemo(() => {
-    if (!overview) return [];
-    return overview.rows.filter((row) => {
-      if (classFilter !== 'ALL' && row.className !== classFilter) return false;
-      if (searchTerm.trim()) {
-        const q = searchTerm.toLowerCase();
-        return (
-          row.sliceFileName.toLowerCase().includes(q) ||
-          row.className.toLowerCase().includes(q) ||
-          `fold${row.fold}`.includes(q)
-        );
-      }
-      return true;
-    });
-  }, [overview, classFilter, searchTerm]);
+  const handleResetModel = async () => {
+    try {
+      const res = await resetModelRequest(datasetId);
+      setOverview((prev) => (prev ? { ...prev, model: res.model } : prev));
+      setTrainingJob(null);
+      void refreshSharedFeeds(datasetId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to reset model');
+    }
+  };
+
+  const handleSaveSnapshot = async (name: string) => {
+    try {
+      await saveExperimentSnapshot(datasetId, name);
+      void refreshSharedFeeds(datasetId);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save experiment');
+    }
+  };
+
+  const handleDeleteExperiment = async (id: string) => {
+    try {
+      await deleteExperimentRequest(id);
+      setExperiments((prev) => prev.filter((e) => e.id !== id));
+    } catch {
+      // Ignore delete errors
+    }
+  };
 
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100">
-      <header className="border-b border-slate-800 bg-slate-900/80 backdrop-blur">
-        <div className="mx-auto flex max-w-7xl flex-col gap-4 px-4 py-4 sm:flex-row sm:items-center sm:justify-between sm:px-6">
-          <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-sky-500/15 text-sky-400 ring-1 ring-sky-500/30">
-              <AudioLines className="h-5 w-5" />
+    <div className="min-h-screen flex bg-slate-50 text-slate-900 dark:bg-[#0B0D12] dark:text-slate-100">
+      <Sidebar
+        activeRoute={activeRoute}
+        onNavigate={setActiveRoute}
+        collapsed={sidebarCollapsed}
+        onToggleCollapse={() => setSidebarCollapsed((c) => !c)}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+        datasetId={datasetId}
+        testAccuracy={overview?.model.testAccuracy ?? null}
+        trainingActive={trainingJob?.status === 'running'}
+      />
+
+      <div className="flex-1 min-w-0 flex flex-col">
+        <TopBar
+          activeRoute={activeRoute}
+          datasetId={datasetId}
+          onDatasetChange={(id) => {
+            setTrainingJob(null);
+            setDatasetId(id);
+          }}
+          onOpenMobileMenu={() => setMobileMenuOpen(true)}
+          onOpenCommandPalette={() => setCommandOpen(true)}
+          theme={theme}
+          onToggleTheme={toggleTheme}
+        />
+
+        <main className="flex-1 p-4 sm:p-6 max-w-[1600px] w-full mx-auto">
+          {error && (
+            <div
+              role="alert"
+              className="mb-5 rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-3 text-xs text-red-700 dark:text-red-300"
+            >
+              {error}
             </div>
-            <div>
-              <h1 className="text-lg font-semibold tracking-tight text-white">Find App by Sound ML</h1>
-              <p className="text-xs text-slate-400">
-                40-Band MFCC Feature Extraction &amp; Sequential MLP Audio Classifier
-              </p>
-            </div>
-          </div>
+          )}
 
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs font-medium text-slate-400">Model Dataset:</span>
-            <div className="inline-flex rounded-lg border border-slate-700 bg-slate-950 p-1">
-              <button
-                type="button"
-                onClick={() => setDatasetId('datasetM2')}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                  datasetId === 'datasetM2'
-                    ? 'bg-sky-500 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                Touch Gestures (datasetM2.csv)
-              </button>
-              <button
-                type="button"
-                onClick={() => setDatasetId('dataset')}
-                className={`rounded-md px-3 py-1.5 text-xs font-medium transition ${
-                  datasetId === 'dataset'
-                    ? 'bg-sky-500 text-slate-950'
-                    : 'text-slate-300 hover:text-white'
-                }`}
-              >
-                App Categories (dataset.csv)
-              </button>
-            </div>
-          </div>
-        </div>
+          {loading || !overview ? (
+            <DashboardSkeleton />
+          ) : (
+            <>
+              {activeRoute === 'dashboard' && (
+                <DashboardView
+                  overview={overview}
+                  experiments={experiments}
+                  predictionHistory={predictionHistory}
+                  activityEvents={activityEvents}
+                  trainingJob={trainingJob}
+                  onNavigate={setActiveRoute}
+                />
+              )}
 
-        <div className="mx-auto flex max-w-7xl gap-1 px-4 sm:px-6">
-          <button
-            type="button"
-            onClick={() => setActiveTab('predict')}
-            className={`flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition ${
-              activeTab === 'predict'
-                ? 'border-sky-400 text-sky-400'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Activity className="h-4 w-4" />
-            Sound Predictor
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('model')}
-            className={`flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition ${
-              activeTab === 'model'
-                ? 'border-sky-400 text-sky-400'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Brain className="h-4 w-4" />
-            MLP Architecture &amp; Training
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab('dataset')}
-            className={`flex items-center gap-2 border-b-2 px-4 py-2.5 text-sm font-medium transition ${
-              activeTab === 'dataset'
-                ? 'border-sky-400 text-sky-400'
-                : 'border-transparent text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            <Database className="h-4 w-4" />
-            Dataset &amp; Preprocessing
-          </button>
-        </div>
-      </header>
+              {activeRoute === 'studio' && (
+                <AudioStudioView
+                  datasetId={datasetId}
+                  testFiles={testFiles}
+                  activeSample={activeSample}
+                  activePrediction={activePrediction}
+                  activeAudioUrl={activeAudioUrl}
+                  predictionHistory={predictionHistory}
+                  predicting={predicting}
+                  error={studioError}
+                  onPredictFile={handlePredictFile}
+                  onPredictWavBase64={handlePredictWavBase64}
+                />
+              )}
 
-      <main className="mx-auto max-w-7xl px-4 py-6 sm:px-6">
-        {errorMsg && (
-          <div className="mb-4 rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
-            {errorMsg}
-          </div>
-        )}
+              {activeRoute === 'lab' && (
+                <MlLabView
+                  overview={overview}
+                  trainingJob={trainingJob}
+                  experiments={experiments}
+                  onStartTraining={handleStartTraining}
+                  onStopTraining={handleStopTraining}
+                  onResetModel={handleResetModel}
+                  onSaveSnapshot={handleSaveSnapshot}
+                />
+              )}
 
-        {loadingDataset && !overview ? (
-          <div className="flex h-64 items-center justify-center rounded-xl border border-slate-800 bg-slate-900/40">
-            <div className="flex items-center gap-3 text-sm text-slate-300">
-              <RefreshCw className="h-4 w-4 animate-spin text-sky-400" />
-              Extracting 40-MFCC features and training MLP model...
-            </div>
-          </div>
-        ) : (
-          <>
-            {activeTab === 'predict' && (
-              <div className="grid gap-6 lg:grid-cols-12">
-                {/* Left Column: Audio Source & Playback */}
-                <section className="space-y-4 lg:col-span-5">
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                    <h2 className="mb-3 flex items-center gap-2 text-sm font-semibold text-white">
-                      <FileAudio className="h-4 w-4 text-sky-400" />
-                      Audio Input &amp; Test Samples
-                    </h2>
+              {activeRoute === 'explorer' && (
+                <DatasetExplorerView
+                  overview={overview}
+                  onInspectInStudio={(relPath) => {
+                    setActiveRoute('studio');
+                    void handlePredictFile(relPath);
+                  }}
+                />
+              )}
 
-                    <div className="mb-4 flex flex-wrap gap-2">
-                      <input
-                        ref={fileInputRef}
-                        type="file"
-                        accept=".wav,audio/wav"
-                        onChange={handleFileUpload}
-                        className="hidden"
-                      />
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="inline-flex items-center gap-2 rounded-lg border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-100 transition hover:bg-slate-700"
-                      >
-                        <Upload className="h-3.5 w-3.5 text-sky-400" />
-                        Upload .WAV File
-                      </button>
+              {activeRoute === 'analyst' && (
+                <AiAnalystView
+                  diagnostic={diagnostic}
+                  loading={analystLoading}
+                  experiments={experiments}
+                  selectedExperimentId={selectedAnalystExpId}
+                  onSelectExperiment={(id) => setSelectedAnalystExpId(id)}
+                  onRefreshDiagnostics={() => void refreshDiagnostics(datasetId, selectedAnalystExpId)}
+                />
+              )}
 
-                      {!recording ? (
-                        <button
-                          type="button"
-                          onClick={startRecording}
-                          className="inline-flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-3 py-2 text-xs font-medium text-emerald-200 transition hover:bg-emerald-500/25"
-                        >
-                          <Mic className="h-3.5 w-3.5" />
-                          Record Mic Audio
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={stopRecording}
-                          className="inline-flex items-center gap-2 rounded-lg border border-rose-500/50 bg-rose-500/20 px-3 py-2 text-xs font-medium text-rose-200 transition hover:bg-rose-500/30"
-                        >
-                          <Square className="h-3.5 w-3.5 fill-current" />
-                          Stop &amp; Classify
-                        </button>
-                      )}
-                    </div>
+              {activeRoute === 'reports' && (
+                <ReportsView
+                  overview={overview}
+                  experiments={experiments}
+                  predictionHistory={predictionHistory}
+                  diagnostic={diagnostic}
+                  onDeleteExperiment={(id) => void handleDeleteExperiment(id)}
+                />
+              )}
+            </>
+          )}
+        </main>
+      </div>
 
-                    <div className="mb-3">
-                      <label className="mb-1.5 block text-xs font-medium text-slate-400">
-                        Standalone Audio Clips (dataset/audio/*.wav)
-                      </label>
-                      <div className="max-h-60 space-y-1 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950 p-2">
-                        {testFiles.map((file) => {
-                          const isSelected = selectedPath === file.relativePath;
-                          return (
-                            <button
-                              key={file.relativePath}
-                              type="button"
-                              onClick={() => {
-                                setUploadedAudioUrl(null);
-                                setSelectedPath(file.relativePath);
-                                runPredictFile(datasetId, file.relativePath);
-                              }}
-                              className={`flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-xs transition ${
-                                isSelected
-                                  ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40'
-                                  : 'text-slate-300 hover:bg-slate-800/80'
-                              }`}
-                            >
-                              <span className="truncate font-mono">{file.fileName}</span>
-                              <span className="ml-2 shrink-0 text-[11px] text-slate-500">
-                                {(file.sizeBytes / 1024).toFixed(0)} KB
-                              </span>
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-
-                    {audioPlayerSrc && (
-                      <div className="rounded-lg border border-slate-800 bg-slate-950 p-3">
-                        <div className="mb-1.5 flex items-center justify-between text-xs text-slate-400">
-                          <span className="font-mono text-slate-200">{inspected?.fileName || selectedPath}</span>
-                          <span>WAV Playback</span>
-                        </div>
-                        <audio controls src={audioPlayerSrc} className="h-9 w-full" />
-                      </div>
-                    )}
-                  </div>
-
-                  {/* WavFileHelper Properties */}
-                  {inspected && (
-                    <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                      <h3 className="mb-3 text-sm font-semibold text-white">
-                        Audio Preprocessing Properties (WavFileHelper)
-                      </h3>
-                      <div className="grid grid-cols-2 gap-3 text-xs">
-                        <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-                          <div className="text-slate-400">Channels</div>
-                          <div className="mt-0.5 font-mono text-sm font-semibold text-white">
-                            {inspected.properties.numChannels} → 1 (mono)
-                          </div>
-                        </div>
-                        <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-                          <div className="text-slate-400">Sample Rate</div>
-                          <div className="mt-0.5 font-mono text-sm font-semibold text-white">
-                            {inspected.properties.sampleRate} → 22050 Hz
-                          </div>
-                        </div>
-                        <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-                          <div className="text-slate-400">Bit Depth</div>
-                          <div className="mt-0.5 font-mono text-sm font-semibold text-white">
-                            {inspected.properties.bitDepth}-bit PCM
-                          </div>
-                        </div>
-                        <div className="rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-                          <div className="text-slate-400">Duration</div>
-                          <div className="mt-0.5 font-mono text-sm font-semibold text-white">
-                            {inspected.properties.durationSeconds.toFixed(2)} s
-                          </div>
-                        </div>
-                        <div className="col-span-2 rounded-lg border border-slate-800 bg-slate-950 p-2.5">
-                          <div className="flex justify-between text-slate-400">
-                            <span>Original PCM Range</span>
-                            <span className="font-mono text-slate-200">
-                              {inspected.properties.originalMin} to {inspected.properties.originalMax}
-                            </span>
-                          </div>
-                          <div className="mt-1 flex justify-between text-slate-400">
-                            <span>Normalized Mono Range</span>
-                            <span className="font-mono text-emerald-300">
-                              {inspected.properties.normalizedMin} to {inspected.properties.normalizedMax}
-                            </span>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </section>
-
-                {/* Right Column: Prediction & Signal Visualizations */}
-                <section className="space-y-4 lg:col-span-7">
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                    <div className="mb-4 flex items-center justify-between">
-                      <div>
-                        <h2 className="text-sm font-semibold text-white">MLP Classification Result</h2>
-                        <p className="text-xs text-slate-400">
-                          {overview?.csvName} • {overview?.model.classes.length ?? 5} output classes •{' '}
-                          {overview ? `${(overview.model.testAccuracy * 100).toFixed(1)}% test accuracy` : ''}
-                        </p>
-                      </div>
-                      {predicting && (
-                        <span className="inline-flex items-center gap-1.5 text-xs text-sky-400">
-                          <RefreshCw className="h-3.5 w-3.5 animate-spin" />
-                          Classifying...
-                        </span>
-                      )}
-                    </div>
-
-                    {prediction && (
-                      <div className="space-y-4">
-                        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-sky-500/30 bg-sky-500/10 px-4 py-3.5">
-                          <div>
-                            <div className="text-xs uppercase tracking-wider text-sky-300/80">
-                              Predicted Class
-                            </div>
-                            <div className="mt-0.5 text-2xl font-bold text-white">
-                              {prediction.predictedClass}
-                            </div>
-                          </div>
-                          <div className="text-right">
-                            <div className="text-xs text-slate-400">Confidence</div>
-                            <div className="font-mono text-xl font-semibold text-sky-300">
-                              {(prediction.confidence * 100).toFixed(2)}%
-                            </div>
-                          </div>
-                        </div>
-
-                        <div className="space-y-2.5">
-                          {prediction.probabilities.map((item) => {
-                            const pct = item.probability * 100;
-                            const isTop = item.className === prediction.predictedClass;
-                            return (
-                              <div key={item.className} className="space-y-1">
-                                <div className="flex items-center justify-between text-xs">
-                                  <span className={isTop ? 'font-semibold text-white' : 'text-slate-300'}>
-                                    {item.className}
-                                  </span>
-                                  <span className="font-mono text-slate-400">{pct.toFixed(4)}%</span>
-                                </div>
-                                <div className="h-2.5 overflow-hidden rounded-full bg-slate-800">
-                                  <div
-                                    className={`h-full rounded-full transition-all duration-300 ${
-                                      isTop ? 'bg-sky-400' : 'bg-slate-600'
-                                    }`}
-                                    style={{ width: `${Math.max(1, pct)}%` }}
-                                  />
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-
-                  {inspected && (
-                    <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 space-y-4">
-                      <div>
-                        <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                          Normalized Mono Audio Waveform (22.05 kHz)
-                        </h3>
-                        <WaveformChart data={inspected.waveformPreview} />
-                      </div>
-                      <div>
-                        <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                          Extracted 40-MFCC Mean Feature Vector
-                        </h3>
-                        <MfccChart mfcc={inspected.mfcc} />
-                      </div>
-                    </div>
-                  )}
-                </section>
-              </div>
-            )}
-
-            {activeTab === 'model' && overview && (
-              <div className="space-y-6">
-                {/* Summary KPI Row */}
-                <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-                    <div className="text-xs text-slate-400">Training Accuracy</div>
-                    <div className="mt-1 font-mono text-2xl font-bold text-sky-400">
-                      {(overview.model.trainAccuracy * 100).toFixed(2)}%
-                    </div>
-                    <div className="mt-1 text-xs text-slate-500">
-                      {overview.model.trainSamples} samples (80% split)
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-                    <div className="text-xs text-slate-400">Testing Accuracy</div>
-                    <div className="mt-1 font-mono text-2xl font-bold text-emerald-400">
-                      {(overview.model.testAccuracy * 100).toFixed(2)}%
-                    </div>
-                    <div className="mt-1 text-xs text-slate-500">
-                      {overview.model.testSamples} samples (20% split)
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-                    <div className="text-xs text-slate-400">Total Trainable Params</div>
-                    <div className="mt-1 font-mono text-2xl font-bold text-white">
-                      {overview.model.totalParams.toLocaleString()}
-                    </div>
-                    <div className="mt-1 text-xs text-slate-500">Sequential 40 → 256 → 256 → 5</div>
-                  </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-                    <div className="text-xs text-slate-400">Best Checkpoint Epoch</div>
-                    <div className="mt-1 font-mono text-2xl font-bold text-amber-400">
-                      {overview.model.bestEpoch} / {overview.model.epochsTrained}
-                    </div>
-                    <div className="mt-1 text-xs text-slate-500">
-                      Trained in {(overview.model.durationMs / 1000).toFixed(2)}s
-                    </div>
-                  </div>
-                </div>
-
-                {/* Training Curves */}
-                <div className="grid gap-6 lg:grid-cols-2">
-                  <TrainingCurveChart history={overview.model.history} metric="accuracy" />
-                  <TrainingCurveChart history={overview.model.history} metric="loss" />
-                </div>
-
-                {/* Architecture + Hyperparameters + Confusion Matrix */}
-                <div className="grid gap-6 lg:grid-cols-12">
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 lg:col-span-6">
-                    <h3 className="mb-3 flex items-center gap-2 text-sm font-semibold text-white">
-                      <Layers className="h-4 w-4 text-sky-400" />
-                      Sequential MLP Architecture Summary
-                    </h3>
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs">
-                        <thead>
-                          <tr className="border-b border-slate-800 text-slate-400">
-                            <th className="py-2 pr-3">Layer</th>
-                            <th className="py-2 pr-3">Type</th>
-                            <th className="py-2 pr-3">Output Shape</th>
-                            <th className="py-2 text-right">Params</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-800/70 font-mono">
-                          {overview.model.architecture.map((layer) => (
-                            <tr key={layer.name}>
-                              <td className="py-2 pr-3 text-slate-200">{layer.name}</td>
-                              <td className="py-2 pr-3 text-slate-400">
-                                {layer.type}
-                                {layer.activation ? ` (${layer.activation})` : ''}
-                                {layer.rate ? ` (${layer.rate})` : ''}
-                              </td>
-                              <td className="py-2 pr-3 text-slate-300">{layer.outputShape}</td>
-                              <td className="py-2 text-right text-sky-300">
-                                {layer.params.toLocaleString()}
-                              </td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-
-                    <form onSubmit={handleRetrain} className="mt-5 border-t border-slate-800 pt-4">
-                      <h4 className="mb-3 text-xs font-semibold uppercase tracking-wider text-slate-400">
-                        Retrain MLP Classifier
-                      </h4>
-                      <div className="grid grid-cols-3 gap-3">
-                        <label className="text-xs text-slate-300">
-                          Epochs
-                          <input
-                            type="number"
-                            min={10}
-                            max={350}
-                            value={epochsInput}
-                            onChange={(e) => setEpochsInput(Number(e.target.value))}
-                            className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white"
-                          />
-                        </label>
-                        <label className="text-xs text-slate-300">
-                          Batch Size
-                          <input
-                            type="number"
-                            min={8}
-                            max={64}
-                            value={batchSizeInput}
-                            onChange={(e) => setBatchSizeInput(Number(e.target.value))}
-                            className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white"
-                          />
-                        </label>
-                        <label className="text-xs text-slate-300">
-                          Adam LR
-                          <input
-                            type="number"
-                            step="0.0005"
-                            min={0.0005}
-                            max={0.02}
-                            value={lrInput}
-                            onChange={(e) => setLrInput(Number(e.target.value))}
-                            className="mt-1 w-full rounded-md border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-white"
-                          />
-                        </label>
-                      </div>
-                      <button
-                        type="submit"
-                        disabled={training}
-                        className="mt-3 inline-flex items-center gap-2 rounded-lg bg-sky-500 px-4 py-2 text-xs font-semibold text-slate-950 transition hover:bg-sky-400 disabled:opacity-50"
-                      >
-                        <RefreshCw className={`h-3.5 w-3.5 ${training ? 'animate-spin' : ''}`} />
-                        {training ? 'Training Model...' : 'Retrain MLP Model'}
-                      </button>
-                    </form>
-                  </div>
-
-                  {/* Confusion Matrix & Per-Class Test Metrics */}
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5 lg:col-span-6">
-                    <h3 className="mb-3 text-sm font-semibold text-white">
-                      Test Split Confusion Matrix &amp; Class Accuracy
-                    </h3>
-                    <div className="overflow-x-auto">
-                      <table className="w-full border-collapse text-center text-xs">
-                        <thead>
-                          <tr>
-                            <th className="p-1.5 text-left text-slate-400">Actual \ Pred</th>
-                            {overview.model.classes.map((cls) => (
-                              <th key={cls} className="p-1.5 font-mono text-slate-300">
-                                {cls}
-                              </th>
-                            ))}
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {overview.model.confusionMatrix.map((row, rIdx) => (
-                            <tr key={overview.model.classes[rIdx]} className="border-t border-slate-800">
-                              <td className="p-1.5 text-left font-mono text-slate-300">
-                                {overview.model.classes[rIdx]}
-                              </td>
-                              {row.map((count, cIdx) => {
-                                const isDiag = rIdx === cIdx;
-                                return (
-                                  <td
-                                    key={cIdx}
-                                    className={`p-1.5 font-mono ${
-                                      isDiag && count > 0
-                                        ? 'bg-emerald-500/20 font-semibold text-emerald-300'
-                                        : count > 0
-                                          ? 'bg-rose-500/15 text-rose-300'
-                                          : 'text-slate-600'
-                                    }`}
-                                  >
-                                    {count}
-                                  </td>
-                                );
-                              })}
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-
-                    <div className="mt-5 space-y-2 border-t border-slate-800 pt-4">
-                      <h4 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-                        Per-Class Validation Accuracy
-                      </h4>
-                      {overview.model.perClassMetrics.map((m) => (
-                        <div key={m.className} className="flex items-center justify-between text-xs">
-                          <span className="font-mono text-slate-200">{m.className}</span>
-                          <span className="font-mono text-slate-400">
-                            {m.correct}/{m.total} ({(m.accuracy * 100).toFixed(1)}%)
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              </div>
-            )}
-
-            {activeTab === 'dataset' && overview && (
-              <div className="space-y-6">
-                <div className="grid gap-4 sm:grid-cols-3">
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-                    <div className="text-xs text-slate-400">Metadata CSV</div>
-                    <div className="mt-1 font-mono text-lg font-bold text-white">{overview.csvName}</div>
-                    <div className="mt-1 text-xs text-slate-500">{overview.totalRows} indexed records</div>
-                  </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-                    <div className="text-xs text-slate-400">Valid Audio Files</div>
-                    <div className="mt-1 font-mono text-lg font-bold text-emerald-400">
-                      {overview.validFiles}
-                    </div>
-                    <div className="mt-1 text-xs text-slate-500">
-                      {overview.missingFiles} missing in repository
-                    </div>
-                  </div>
-                  <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-4">
-                    <div className="text-xs text-slate-400">Class Distribution</div>
-                    <div className="mt-2 flex flex-wrap gap-1.5">
-                      {overview.classCounts.map((c) => (
-                        <span
-                          key={c.className}
-                          className="rounded border border-slate-700 bg-slate-950 px-2 py-0.5 font-mono text-[11px] text-slate-300"
-                        >
-                          {c.className}: {c.count}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                  <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        value={classFilter}
-                        onChange={(e) => setClassFilter(e.target.value)}
-                        className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200"
-                      >
-                        <option value="ALL">All Classes ({overview.totalRows})</option>
-                        {overview.classCounts.map((c) => (
-                          <option key={c.className} value={c.className}>
-                            {c.className} ({c.count})
-                          </option>
-                        ))}
-                      </select>
-                      <input
-                        type="text"
-                        placeholder="Filter by file or fold..."
-                        value={searchTerm}
-                        onChange={(e) => setSearchTerm(e.target.value)}
-                        className="rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs text-slate-200 placeholder:text-slate-500"
-                      />
-                    </div>
-                    <span className="text-xs text-slate-400">
-                      Showing {filteredRows.length} of {overview.rows.length} rows
-                    </span>
-                  </div>
-
-                  <div className="max-h-[460px] overflow-auto rounded-lg border border-slate-800">
-                    <table className="w-full text-left text-xs">
-                      <thead className="sticky top-0 bg-slate-950 text-slate-400">
-                        <tr className="border-b border-slate-800">
-                          <th className="px-3 py-2.5">#</th>
-                          <th className="px-3 py-2.5">Slice File</th>
-                          <th className="px-3 py-2.5">Fold</th>
-                          <th className="px-3 py-2.5">Class</th>
-                          <th className="px-3 py-2.5">fsID</th>
-                          <th className="px-3 py-2.5">Status</th>
-                          <th className="px-3 py-2.5 text-right">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-slate-800/70">
-                        {filteredRows.map((row) => (
-                          <tr key={row.rowIndex} className="hover:bg-slate-800/40">
-                            <td className="px-3 py-2 font-mono text-slate-500">{row.rowIndex}</td>
-                            <td className="px-3 py-2 font-mono text-slate-200">{row.sliceFileName}</td>
-                            <td className="px-3 py-2 font-mono text-slate-400">fold{row.fold}</td>
-                            <td className="px-3 py-2 font-medium text-sky-300">{row.className}</td>
-                            <td className="px-3 py-2 font-mono text-slate-400">{row.fsId}</td>
-                            <td className="px-3 py-2">
-                              {row.exists ? (
-                                <span className="text-emerald-400">Available</span>
-                              ) : (
-                                <span className="text-rose-400">Missing WAV</span>
-                              )}
-                            </td>
-                            <td className="px-3 py-2 text-right">
-                              {row.exists && (
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setUploadedAudioUrl(null);
-                                    setSelectedPath(row.relativePath);
-                                    setActiveTab('predict');
-                                    runPredictFile(datasetId, row.relativePath);
-                                  }}
-                                  className="inline-flex items-center gap-1 rounded bg-sky-500/15 px-2.5 py-1 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
-                                >
-                                  <Play className="h-3 w-3" />
-                                  Inspect &amp; Predict
-                                </button>
-                              )}
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                </div>
-              </div>
-            )}
-          </>
-        )}
-      </main>
+      <CommandPalette
+        open={commandOpen}
+        onClose={() => setCommandOpen(false)}
+        onNavigate={setActiveRoute}
+        onDatasetChange={(id) => {
+          setTrainingJob(null);
+          setDatasetId(id);
+        }}
+        onInspectAndPredict={(relPath) => void handlePredictFile(relPath)}
+        testFiles={testFiles}
+        rows={overview?.rows ?? []}
+      />
     </div>
   );
 }

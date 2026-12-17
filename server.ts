@@ -2,15 +2,28 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  buildDiagnosticAnalysis,
+  deleteExperiment,
+  exportFilteredDataset,
   getDatasetOverview,
+  getDatasetQuality,
+  getTrainingJobStatus,
   inspectAudio,
+  listActivityFeed,
+  listExperiments,
+  listPredictionHistory,
   listStandaloneTestFiles,
   predictFromDatasetFile,
   predictFromWavBuffer,
+  resetModelToBaseline,
   resolveSafeAudioPath,
   retrainModel,
+  saveCustomExperiment,
+  startAsyncTraining,
+  stopTrainingJob,
   type DatasetId,
 } from './server/datasetService.ts';
+import type { ModelArchitectureId } from './server/mlp.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
@@ -20,9 +33,14 @@ function parseDatasetId(raw: unknown): DatasetId {
   return raw === 'dataset' ? 'dataset' : 'datasetM2';
 }
 
+function parseArchitectureId(raw: unknown): ModelArchitectureId {
+  if (raw === 'compact_mlp' || raw === 'deep_mlp') return raw;
+  return 'basic_mlp';
+}
+
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '25mb' }));
+  app.use(express.json({ limit: '30mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok' });
@@ -35,6 +53,36 @@ async function startServer() {
       res.json(overview);
     } catch (error) {
       res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to load dataset' });
+    }
+  });
+
+  app.get('/api/datasets/:datasetId/quality', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.params.datasetId);
+      res.json(getDatasetQuality(datasetId));
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to inspect dataset quality' });
+    }
+  });
+
+  app.get('/api/datasets/:datasetId/export', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.params.datasetId);
+      const format = req.query.format === 'json' ? 'json' : 'csv';
+      const exported = exportFilteredDataset(datasetId, {
+        format,
+        className: typeof req.query.className === 'string' ? req.query.className : undefined,
+        fold: typeof req.query.fold === 'string' ? req.query.fold : undefined,
+        search: typeof req.query.search === 'string' ? req.query.search : undefined,
+        onlyMissing: req.query.onlyMissing === 'true',
+        onlyOutliers: req.query.onlyOutliers === 'true',
+        onlyDuplicates: req.query.onlyDuplicates === 'true',
+      });
+      res.setHeader('Content-Type', exported.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${exported.fileName}"`);
+      res.send(exported.body);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to export dataset' });
     }
   });
 
@@ -63,6 +111,9 @@ async function startServer() {
         const parts = range.replace(/bytes=/, '').split('-');
         const start = Number.parseInt(parts[0], 10);
         const end = parts[1] ? Number.parseInt(parts[1], 10) : stat.size - 1;
+        if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || end >= stat.size || start > end) {
+          return res.status(416).json({ error: 'Invalid byte range' });
+        }
         const chunkSize = end - start + 1;
         res.writeHead(206, {
           'Content-Range': `bytes ${start}-${end}/${stat.size}`,
@@ -103,11 +154,15 @@ async function startServer() {
       const filePath = typeof req.body?.filePath === 'string' ? req.body.filePath : '';
       const wavBase64 = typeof req.body?.wavBase64 === 'string' ? req.body.wavBase64 : '';
       const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : 'recording.wav';
+      const source = req.body?.source === 'microphone' ? 'microphone' : 'upload';
 
       if (wavBase64) {
         const stripped = wavBase64.includes(',') ? wavBase64.split(',')[1] : wavBase64;
         const buffer = Buffer.from(stripped, 'base64');
-        const result = predictFromWavBuffer(datasetId, fileName, buffer);
+        if (buffer.length === 0) {
+          return res.status(400).json({ error: 'Uploaded WAV payload is empty' });
+        }
+        const result = predictFromWavBuffer(datasetId, fileName, buffer, source);
         return res.json(result);
       }
 
@@ -128,10 +183,116 @@ async function startServer() {
       const epochs = typeof req.body?.epochs === 'number' ? req.body.epochs : undefined;
       const batchSize = typeof req.body?.batchSize === 'number' ? req.body.batchSize : undefined;
       const learningRate = typeof req.body?.learningRate === 'number' ? req.body.learningRate : undefined;
-      const summary = retrainModel(datasetId, { epochs, batchSize, learningRate });
-      res.json({ model: summary });
+      const architectureId = parseArchitectureId(req.body?.architectureId);
+      const experimentName = typeof req.body?.experimentName === 'string' ? req.body.experimentName : undefined;
+      const { model, experiment } = retrainModel(datasetId, {
+        epochs,
+        batchSize,
+        learningRate,
+        architectureId,
+        experimentName,
+      });
+      res.json({ model, experiment });
     } catch (error) {
       res.status(500).json({ error: error instanceof Error ? error.message : 'Training failed' });
+    }
+  });
+
+  app.post('/api/train/start', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.body?.datasetId);
+      const epochs = typeof req.body?.epochs === 'number' ? req.body.epochs : undefined;
+      const batchSize = typeof req.body?.batchSize === 'number' ? req.body.batchSize : undefined;
+      const learningRate = typeof req.body?.learningRate === 'number' ? req.body.learningRate : undefined;
+      const architectureId = parseArchitectureId(req.body?.architectureId);
+      const experimentName = typeof req.body?.experimentName === 'string' ? req.body.experimentName : undefined;
+      const job = startAsyncTraining(datasetId, {
+        epochs,
+        batchSize,
+        learningRate,
+        architectureId,
+        experimentName,
+      });
+      res.json(job);
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to start training job' });
+    }
+  });
+
+  app.get('/api/train/status/:jobId', (req, res) => {
+    const status = getTrainingJobStatus(req.params.jobId);
+    if (!status) {
+      return res.status(404).json({ error: 'Training job not found' });
+    }
+    res.json(status);
+  });
+
+  app.post('/api/train/stop/:jobId', (req, res) => {
+    const status = stopTrainingJob(req.params.jobId);
+    if (!status) {
+      return res.status(404).json({ error: 'Training job not found' });
+    }
+    res.json(status);
+  });
+
+  app.post('/api/train/reset', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.body?.datasetId);
+      const result = resetModelToBaseline(datasetId);
+      res.json(result);
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to reset model' });
+    }
+  });
+
+  app.get('/api/experiments', (req, res) => {
+    const datasetId = req.query.datasetId ? parseDatasetId(req.query.datasetId) : undefined;
+    res.json({ experiments: listExperiments(datasetId) });
+  });
+
+  app.post('/api/experiments', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.body?.datasetId);
+      const name = typeof req.body?.name === 'string' ? req.body.name : '';
+      const experiment = saveCustomExperiment(datasetId, name);
+      res.json({ experiment });
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to save experiment' });
+    }
+  });
+
+  app.delete('/api/experiments/:id', (req, res) => {
+    const removed = deleteExperiment(req.params.id);
+    if (!removed) {
+      return res.status(404).json({ error: 'Experiment not found' });
+    }
+    res.json({ deleted: true });
+  });
+
+  app.get('/api/predictions/history', (req, res) => {
+    const datasetId = req.query.datasetId ? parseDatasetId(req.query.datasetId) : undefined;
+    res.json({ history: listPredictionHistory(datasetId) });
+  });
+
+  app.get('/api/activity', (_req, res) => {
+    res.json({ events: listActivityFeed() });
+  });
+
+  app.post('/api/analyst', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.body?.datasetId);
+      const experimentId = typeof req.body?.experimentId === 'string' ? req.body.experimentId : undefined;
+      const latestSample = req.body?.latestSample ?? null;
+      const latestPrediction = req.body?.latestPrediction ?? null;
+      const report = buildDiagnosticAnalysis({
+        datasetId,
+        experimentId,
+        latestSample,
+        latestPrediction,
+      });
+      res.json(report);
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Diagnostic analysis failed' });
     }
   });
 
