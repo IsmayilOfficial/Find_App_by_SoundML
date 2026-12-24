@@ -1,6 +1,29 @@
 export type DatasetId = 'datasetM2' | 'dataset';
 export type ModelArchitectureId = 'basic_mlp' | 'compact_mlp' | 'deep_mlp';
+export type SplitStrategy = 'deduplicated_80_20' | 'kfold_cv' | 'random_80_20';
 export type NavRoute = 'dashboard' | 'studio' | 'lab' | 'explorer' | 'analyst' | 'reports';
+
+export interface CrossValidationFoldResult {
+  fold: number;
+  trainSamples: number;
+  valSamples: number;
+  bestEpoch: number;
+  trainAccuracy: number;
+  valAccuracy: number;
+  valLoss: number;
+  macroF1: number;
+}
+
+export interface CrossValidationSummary {
+  k: number;
+  folds: CrossValidationFoldResult[];
+  meanValAccuracy: number;
+  stdValAccuracy: number;
+  meanMacroF1: number;
+  stdMacroF1: number;
+  meanValLoss: number;
+  stdValLoss: number;
+}
 
 export interface WavProperties {
   numChannels: number;
@@ -110,6 +133,12 @@ export interface ModelSummary {
   macroF1: number;
   weightedF1: number;
   durationMs: number;
+  splitStrategy: SplitStrategy;
+  totalInputSamples: number;
+  uniqueSamples: number;
+  duplicatesRemoved: number;
+  leakageCount: number;
+  cvSummary: CrossValidationSummary | null;
   history: EpochMetric[];
   perClassMetrics: ClassMetric[];
   confusionMatrix: number[][];
@@ -228,6 +257,12 @@ export interface TrainingJobStatus {
   jobId: string;
   datasetId: DatasetId;
   architectureId: ModelArchitectureId;
+  splitStrategy: SplitStrategy;
+  cvFolds: number;
+  currentFold: number;
+  totalFolds: number;
+  currentStep: number;
+  totalSteps: number;
   status: 'running' | 'completed' | 'stopped' | 'failed';
   currentEpoch: number;
   totalEpochs: number;

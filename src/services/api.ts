@@ -9,6 +9,7 @@ import type {
   ModelSummary,
   PredictionHistoryEntry,
   PredictionResult,
+  SplitStrategy,
   TestFileEntry,
   TrainingJobStatus,
 } from '../types';
@@ -74,6 +75,8 @@ export function startAsyncTrainingJob(params: {
   batchSize: number;
   learningRate: number;
   architectureId: ModelArchitectureId;
+  splitStrategy: SplitStrategy;
+  cvFolds?: number;
   experimentName?: string;
 }): Promise<TrainingJobStatus> {
   return requestJson('/api/train/start', {

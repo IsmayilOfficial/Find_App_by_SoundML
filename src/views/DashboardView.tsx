@@ -64,11 +64,18 @@ export function DashboardView({
       accent: quality.healthScore >= 80 ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400',
     },
     {
-      label: 'Validation Accuracy',
-      value: `${(model.testAccuracy * 100).toFixed(1)}%`,
-      detail: `Train ${(model.trainAccuracy * 100).toFixed(1)}% · Macro F1 ${(model.macroF1 * 100).toFixed(1)}%`,
+      label: model.cvSummary ? `CV Accuracy (${model.cvSummary.k}-Fold)` : 'Validation Accuracy',
+      value: model.cvSummary
+        ? `${(model.cvSummary.meanValAccuracy * 100).toFixed(1)}%`
+        : `${(model.testAccuracy * 100).toFixed(1)}%`,
+      detail:
+        model.leakageCount > 0
+          ? `${model.leakageCount} leaked · switch split in ML Lab`
+          : model.cvSummary
+            ? `±${(model.cvSummary.stdValAccuracy * 100).toFixed(1)}% · Macro F1 ${(model.macroF1 * 100).toFixed(1)}%`
+            : `Dedup split · Macro F1 ${(model.macroF1 * 100).toFixed(1)}%`,
       icon: CheckCircle2,
-      accent: 'text-violet-600 dark:text-violet-400',
+      accent: model.leakageCount > 0 ? 'text-amber-500' : 'text-violet-600 dark:text-violet-400',
     },
     {
       label: 'Validation Loss',

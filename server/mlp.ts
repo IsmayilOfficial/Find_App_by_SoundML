@@ -1,5 +1,28 @@
 export type DatasetId = 'datasetM2' | 'dataset';
 export type ModelArchitectureId = 'basic_mlp' | 'compact_mlp' | 'deep_mlp';
+export type SplitStrategy = 'deduplicated_80_20' | 'kfold_cv' | 'random_80_20';
+
+export interface CrossValidationFoldResult {
+  fold: number;
+  trainSamples: number;
+  valSamples: number;
+  bestEpoch: number;
+  trainAccuracy: number;
+  valAccuracy: number;
+  valLoss: number;
+  macroF1: number;
+}
+
+export interface CrossValidationSummary {
+  k: number;
+  folds: CrossValidationFoldResult[];
+  meanValAccuracy: number;
+  stdValAccuracy: number;
+  meanMacroF1: number;
+  stdMacroF1: number;
+  meanValLoss: number;
+  stdValLoss: number;
+}
 
 export interface MlpSample {
   id: string;
@@ -71,6 +94,12 @@ export interface TrainedMlpModel {
   history: EpochMetric[];
   perClassMetrics: ClassMetric[];
   confusionMatrix: number[][];
+  splitStrategy: SplitStrategy;
+  totalInputSamples: number;
+  uniqueSamples: number;
+  duplicatesRemoved: number;
+  leakageCount: number;
+  cvSummary: CrossValidationSummary | null;
   architecture: ModelArchitectureLayer[];
   featureMean: Float64Array;
   featureStd: Float64Array;
@@ -89,6 +118,8 @@ export interface TrainingOptions {
   batchSize?: number;
   learningRate?: number;
   architectureId?: ModelArchitectureId;
+  splitStrategy?: SplitStrategy;
+  cvFolds?: number;
 }
 
 export interface ArchitectureSpec {
@@ -226,6 +257,11 @@ interface TrainingContext {
   epochs: number;
   batchSize: number;
   learningRate: number;
+  splitStrategy: SplitStrategy;
+  totalInputSamples: number;
+  uniqueSamples: number;
+  duplicatesRemoved: number;
+  leakageCount: number;
   startTime: number;
   rng: () => number;
   classes: string[];
@@ -250,15 +286,112 @@ interface TrainingContext {
   history: EpochMetric[];
 }
 
-function initTrainingContext(
-  datasetId: DatasetId,
-  samples: MlpSample[],
-  options: TrainingOptions = {}
-): TrainingContext {
-  if (samples.length < 4) {
-    throw new Error('At least 4 valid audio samples are required to train the classifier');
+export function sampleKey(sample: MlpSample): string {
+  return `${sample.fold}:${sample.fileName.toLowerCase()}`;
+}
+
+export function deduplicateSamples(samples: MlpSample[]): {
+  unique: MlpSample[];
+  duplicatesRemoved: number;
+} {
+  const seen = new Set<string>();
+  const unique: MlpSample[] = [];
+  let duplicatesRemoved = 0;
+  for (const s of samples) {
+    const key = sampleKey(s);
+    if (seen.has(key)) {
+      duplicatesRemoved++;
+      continue;
+    }
+    seen.add(key);
+    unique.push(s);
   }
-  const startTime = Date.now();
+  return { unique, duplicatesRemoved };
+}
+
+export function countOverlapLeakage(trainSamples: MlpSample[], valSamples: MlpSample[]): number {
+  const trainKeys = new Set(trainSamples.map(sampleKey));
+  let overlap = 0;
+  for (const s of valSamples) {
+    if (trainKeys.has(sampleKey(s))) overlap++;
+  }
+  return overlap;
+}
+
+function shuffleInPlace<T>(arr: T[], rng: () => number): void {
+  for (let i = arr.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    const tmp = arr[i];
+    arr[i] = arr[j];
+    arr[j] = tmp;
+  }
+}
+
+function meanAndStdSimple(values: number[]): { mean: number; std: number } {
+  if (values.length === 0) return { mean: 0, std: 0 };
+  const mean = values.reduce((a, b) => a + b, 0) / values.length;
+  const variance = values.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / values.length;
+  return { mean, std: Math.sqrt(variance) };
+}
+
+export function buildStratifiedFolds(
+  samples: MlpSample[],
+  requestedK: number,
+  rng: () => number
+): MlpSample[][] {
+  const k = Math.max(2, Math.min(10, Math.floor(requestedK || 5), Math.floor(samples.length / 2)));
+  const byClass = new Map<string, MlpSample[]>();
+  for (const s of samples) {
+    const list = byClass.get(s.className);
+    if (list) list.push(s);
+    else byClass.set(s.className, [s]);
+  }
+  const folds: MlpSample[][] = Array.from({ length: k }, () => []);
+  const sortedClasses = Array.from(byClass.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  let cursor = 0;
+  for (const cls of sortedClasses) {
+    const bucket = [...(byClass.get(cls) ?? [])];
+    shuffleInPlace(bucket, rng);
+    for (const s of bucket) {
+      folds[cursor % k].push(s);
+      cursor++;
+    }
+  }
+  return folds.filter((f) => f.length > 0);
+}
+
+function splitStratifiedHoldout(
+  samples: MlpSample[],
+  testRatio: number,
+  rng: () => number
+): { trainSamples: MlpSample[]; valSamples: MlpSample[] } {
+  const byClass = new Map<string, MlpSample[]>();
+  for (const s of samples) {
+    const list = byClass.get(s.className);
+    if (list) list.push(s);
+    else byClass.set(s.className, [s]);
+  }
+  const trainSamples: MlpSample[] = [];
+  const valSamples: MlpSample[] = [];
+  const sortedClasses = Array.from(byClass.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const cls of sortedClasses) {
+    const bucket = [...(byClass.get(cls) ?? [])];
+    shuffleInPlace(bucket, rng);
+    if (bucket.length < 2) {
+      trainSamples.push(...bucket);
+      continue;
+    }
+    const valCount = Math.max(1, Math.min(bucket.length - 1, Math.round(bucket.length * testRatio)));
+    valSamples.push(...bucket.slice(0, valCount));
+    trainSamples.push(...bucket.slice(valCount));
+  }
+  if (valSamples.length === 0 && trainSamples.length >= 2) {
+    valSamples.push(trainSamples.pop()!);
+  }
+  return { trainSamples, valSamples };
+}
+
+function normalizeTrainingOptions(options: TrainingOptions = {}) {
   const epochs = Math.max(5, Math.min(350, options.epochs ?? 120));
   const batchSize = Math.max(4, Math.min(64, options.batchSize ?? 32));
   const learningRate = Math.max(0.0001, Math.min(0.05, options.learningRate ?? 0.0025));
@@ -266,50 +399,84 @@ function initTrainingContext(
     options.architectureId && options.architectureId in MODEL_ARCHITECTURES
       ? options.architectureId
       : 'basic_mlp';
-  const spec = MODEL_ARCHITECTURES[archId];
-  const inputDim = 40;
-  const rng = createSeededRng(42);
+  const splitStrategy: SplitStrategy =
+    options.splitStrategy === 'random_80_20' ||
+    options.splitStrategy === 'kfold_cv' ||
+    options.splitStrategy === 'deduplicated_80_20'
+      ? options.splitStrategy
+      : 'deduplicated_80_20';
+  const cvFolds = Math.max(2, Math.min(10, Math.round(options.cvFolds ?? 5)));
+  return {
+    epochs,
+    batchSize,
+    learningRate,
+    spec: MODEL_ARCHITECTURES[archId],
+    splitStrategy,
+    cvFolds,
+  };
+}
 
-  const classes = Array.from(new Set(samples.map((s) => s.className))).sort((a, b) =>
-    a < b ? -1 : a > b ? 1 : 0
-  );
+function initTrainingContextFromSplit(params: {
+  datasetId: DatasetId;
+  classes: string[];
+  trainSamples: MlpSample[];
+  valSamples: MlpSample[];
+  spec: ArchitectureSpec;
+  epochs: number;
+  batchSize: number;
+  learningRate: number;
+  splitStrategy: SplitStrategy;
+  totalInputSamples: number;
+  uniqueSamples: number;
+  duplicatesRemoved: number;
+  leakageCount: number;
+  seed: number;
+  startTime: number;
+}): TrainingContext {
+  const {
+    datasetId,
+    classes,
+    trainSamples,
+    valSamples,
+    spec,
+    epochs,
+    batchSize,
+    learningRate,
+    splitStrategy,
+    totalInputSamples,
+    uniqueSamples,
+    duplicatesRemoved,
+    leakageCount,
+    seed,
+    startTime,
+  } = params;
+  const inputDim = 40;
+  const rng = createSeededRng(seed);
   const numClasses = classes.length;
   const classToIdx = new Map<string, number>();
   classes.forEach((c, idx) => classToIdx.set(c, idx));
 
-  const indices = samples.map((_, idx) => idx);
-  for (let i = indices.length - 1; i > 0; i--) {
-    const j = Math.floor(rng() * (i + 1));
-    const tmp = indices[i];
-    indices[i] = indices[j];
-    indices[j] = tmp;
-  }
-
-  const testCount = Math.max(numClasses, Math.min(indices.length - numClasses, Math.round(indices.length * 0.2)));
-  const testIndices = indices.slice(0, testCount);
-  const trainIndices = indices.slice(testCount);
-
   const featureMean = new Float64Array(inputDim);
   const featureStd = new Float64Array(inputDim);
 
-  for (const idx of trainIndices) {
-    const f = samples[idx].features;
+  for (const s of trainSamples) {
+    const f = s.features;
     for (let d = 0; d < inputDim; d++) {
       featureMean[d] += f[d] ?? 0;
     }
   }
   for (let d = 0; d < inputDim; d++) {
-    featureMean[d] /= Math.max(1, trainIndices.length);
+    featureMean[d] /= Math.max(1, trainSamples.length);
   }
-  for (const idx of trainIndices) {
-    const f = samples[idx].features;
+  for (const s of trainSamples) {
+    const f = s.features;
     for (let d = 0; d < inputDim; d++) {
       const diff = (f[d] ?? 0) - featureMean[d];
       featureStd[d] += diff * diff;
     }
   }
   for (let d = 0; d < inputDim; d++) {
-    featureStd[d] = Math.sqrt(featureStd[d] / Math.max(1, trainIndices.length)) || 1;
+    featureStd[d] = Math.sqrt(featureStd[d] / Math.max(1, trainSamples.length)) || 1;
   }
 
   const encodeFeatures = (raw: number[]): Float64Array => {
@@ -320,10 +487,10 @@ function initTrainingContext(
     return vec;
   };
 
-  const xTrain = trainIndices.map((idx) => encodeFeatures(samples[idx].features));
-  const yTrain = trainIndices.map((idx) => classToIdx.get(samples[idx].className)!);
-  const xTest = testIndices.map((idx) => encodeFeatures(samples[idx].features));
-  const yTest = testIndices.map((idx) => classToIdx.get(samples[idx].className)!);
+  const xTrain = trainSamples.map((s) => encodeFeatures(s.features));
+  const yTrain = trainSamples.map((s) => classToIdx.get(s.className)!);
+  const xTest = valSamples.map((s) => encodeFeatures(s.features));
+  const yTest = valSamples.map((s) => classToIdx.get(s.className)!);
 
   const layerDims = [inputDim, ...spec.hiddenDims, numClasses];
   const layers: DenseLayerWeights[] = [];
@@ -368,6 +535,11 @@ function initTrainingContext(
     epochs,
     batchSize,
     learningRate,
+    splitStrategy,
+    totalInputSamples,
+    uniqueSamples,
+    duplicatesRemoved,
+    leakageCount,
     startTime,
     rng,
     classes,
@@ -391,6 +563,68 @@ function initTrainingContext(
     adamStep: 0,
     history: [],
   };
+}
+
+function initTrainingContext(
+  datasetId: DatasetId,
+  samples: MlpSample[],
+  options: TrainingOptions = {}
+): TrainingContext {
+  if (samples.length < 4) {
+    throw new Error('At least 4 valid audio samples are required to train the classifier');
+  }
+  const startTime = Date.now();
+  const { epochs, batchSize, learningRate, spec, splitStrategy } = normalizeTrainingOptions(options);
+  const splitRng = createSeededRng(42);
+  const { unique, duplicatesRemoved } = deduplicateSamples(samples);
+  const classes = Array.from(new Set(samples.map((s) => s.className))).sort((a, b) =>
+    a < b ? -1 : a > b ? 1 : 0
+  );
+  const numClasses = classes.length;
+
+  let trainSamples: MlpSample[];
+  let valSamples: MlpSample[];
+  let effectiveDuplicatesRemoved = 0;
+
+  if (splitStrategy === 'random_80_20') {
+    const indices = samples.map((_, idx) => idx);
+    shuffleInPlace(indices, splitRng);
+    const testCount = Math.max(
+      numClasses,
+      Math.min(indices.length - numClasses, Math.round(indices.length * 0.2))
+    );
+    valSamples = indices.slice(0, testCount).map((idx) => samples[idx]);
+    trainSamples = indices.slice(testCount).map((idx) => samples[idx]);
+    effectiveDuplicatesRemoved = 0;
+  } else {
+    if (unique.length < 4) {
+      throw new Error('At least 4 unique audio samples are required for a deduplicated split');
+    }
+    const split = splitStratifiedHoldout(unique, 0.2, splitRng);
+    trainSamples = split.trainSamples;
+    valSamples = split.valSamples;
+    effectiveDuplicatesRemoved = duplicatesRemoved;
+  }
+
+  const leakageCount = countOverlapLeakage(trainSamples, valSamples);
+
+  return initTrainingContextFromSplit({
+    datasetId,
+    classes,
+    trainSamples,
+    valSamples,
+    spec,
+    epochs,
+    batchSize,
+    learningRate,
+    splitStrategy,
+    totalInputSamples: samples.length,
+    uniqueSamples: unique.length,
+    duplicatesRemoved: effectiveDuplicatesRemoved,
+    leakageCount,
+    seed: 42,
+    startTime,
+  });
 }
 
 function forwardInference(
@@ -626,7 +860,14 @@ function runSingleEpoch(ctx: TrainingContext, epoch: number): EpochMetric {
   return metric;
 }
 
-function finalizeModel(ctx: TrainingContext): TrainedMlpModel {
+function finalizeModel(
+  ctx: TrainingContext,
+  cvOverride?: {
+    confusionMatrix: number[][];
+    cvSummary: CrossValidationSummary;
+    totalOutOfFoldSamples: number;
+  }
+): TrainedMlpModel {
   const {
     datasetId,
     spec,
@@ -634,6 +875,11 @@ function finalizeModel(ctx: TrainingContext): TrainedMlpModel {
     inputDim,
     learningRate,
     batchSize,
+    splitStrategy,
+    totalInputSamples,
+    uniqueSamples,
+    duplicatesRemoved,
+    leakageCount,
     featureMean,
     featureStd,
     xTrain,
@@ -651,17 +897,21 @@ function finalizeModel(ctx: TrainingContext): TrainedMlpModel {
   const finalTrain = evaluateSet(bestLayers, xTrain, yTrain, activations);
   const finalTest = evaluateSet(bestLayers, xTest, yTest, activations);
 
-  const confusionMatrix: number[][] = Array.from({ length: numClasses }, () =>
-    Array.from({ length: numClasses }, () => 0)
-  );
-
-  for (let s = 0; s < xTest.length; s++) {
-    const probs = forwardInference(bestLayers, xTest[s], activations);
-    let pred = 0;
-    for (let k = 1; k < numClasses; k++) {
-      if (probs[k] > probs[pred]) pred = k;
+  let confusionMatrix: number[][];
+  if (cvOverride) {
+    confusionMatrix = cvOverride.confusionMatrix;
+  } else {
+    confusionMatrix = Array.from({ length: numClasses }, () =>
+      Array.from({ length: numClasses }, () => 0)
+    );
+    for (let s = 0; s < xTest.length; s++) {
+      const probs = forwardInference(bestLayers, xTest[s], activations);
+      let pred = 0;
+      for (let k = 1; k < numClasses; k++) {
+        if (probs[k] > probs[pred]) pred = k;
+      }
+      confusionMatrix[yTest[s]][pred]++;
     }
-    confusionMatrix[yTest[s]][pred]++;
   }
 
   const { perClassMetrics, macroPrecision, macroRecall, macroF1, weightedF1 } =
@@ -691,6 +941,13 @@ function finalizeModel(ctx: TrainingContext): TrainedMlpModel {
     }
   });
 
+  const reportedTestAccuracy = cvOverride
+    ? cvOverride.cvSummary.meanValAccuracy
+    : finalTest.accuracy;
+  const reportedTestLoss = cvOverride
+    ? cvOverride.cvSummary.meanValLoss
+    : finalTest.loss;
+
   return {
     datasetId,
     architectureId: spec.id,
@@ -702,18 +959,24 @@ function finalizeModel(ctx: TrainingContext): TrainedMlpModel {
     batchSize,
     totalParams,
     trainSamples: xTrain.length,
-    testSamples: xTest.length,
+    testSamples: cvOverride ? cvOverride.totalOutOfFoldSamples : xTest.length,
     epochsTrained: history.length,
     bestEpoch,
     trainAccuracy: Number(finalTrain.accuracy.toFixed(4)),
-    testAccuracy: Number(finalTest.accuracy.toFixed(4)),
+    testAccuracy: Number(reportedTestAccuracy.toFixed(4)),
     finalTrainLoss: Number(finalTrain.loss.toFixed(4)),
-    finalTestLoss: Number(finalTest.loss.toFixed(4)),
+    finalTestLoss: Number(reportedTestLoss.toFixed(4)),
     macroPrecision,
     macroRecall,
     macroF1,
     weightedF1,
     durationMs: Date.now() - startTime,
+    splitStrategy,
+    totalInputSamples,
+    uniqueSamples,
+    duplicatesRemoved,
+    leakageCount,
+    cvSummary: cvOverride ? cvOverride.cvSummary : null,
     history,
     perClassMetrics,
     confusionMatrix,
@@ -724,11 +987,128 @@ function finalizeModel(ctx: TrainingContext): TrainedMlpModel {
   };
 }
 
+function evaluateFoldMetrics(ctx: TrainingContext): {
+  foldResult: Omit<CrossValidationFoldResult, 'fold'>;
+  predictions: Array<{ actual: number; predicted: number }>;
+} {
+  const numClasses = ctx.classes.length;
+  const finalTrain = evaluateSet(ctx.bestLayers, ctx.xTrain, ctx.yTrain, ctx.activations);
+  const finalVal = evaluateSet(ctx.bestLayers, ctx.xTest, ctx.yTest, ctx.activations);
+  const foldMatrix: number[][] = Array.from({ length: numClasses }, () =>
+    Array.from({ length: numClasses }, () => 0)
+  );
+  const predictions: Array<{ actual: number; predicted: number }> = [];
+  for (let s = 0; s < ctx.xTest.length; s++) {
+    const probs = forwardInference(ctx.bestLayers, ctx.xTest[s], ctx.activations);
+    let pred = 0;
+    for (let k = 1; k < numClasses; k++) {
+      if (probs[k] > probs[pred]) pred = k;
+    }
+    foldMatrix[ctx.yTest[s]][pred]++;
+    predictions.push({ actual: ctx.yTest[s], predicted: pred });
+  }
+  const { macroF1 } = computeClassificationMetrics(ctx.classes, foldMatrix);
+  return {
+    foldResult: {
+      trainSamples: ctx.xTrain.length,
+      valSamples: ctx.xTest.length,
+      bestEpoch: ctx.bestEpoch,
+      trainAccuracy: Number(finalTrain.accuracy.toFixed(4)),
+      valAccuracy: Number(finalVal.accuracy.toFixed(4)),
+      valLoss: Number(finalVal.loss.toFixed(4)),
+      macroF1,
+    },
+    predictions,
+  };
+}
+
+function buildCvSummary(foldResults: CrossValidationFoldResult[]): CrossValidationSummary {
+  const accStats = meanAndStdSimple(foldResults.map((f) => f.valAccuracy));
+  const f1Stats = meanAndStdSimple(foldResults.map((f) => f.macroF1));
+  const lossStats = meanAndStdSimple(foldResults.map((f) => f.valLoss));
+  return {
+    k: foldResults.length,
+    folds: foldResults,
+    meanValAccuracy: Number(accStats.mean.toFixed(4)),
+    stdValAccuracy: Number(accStats.std.toFixed(4)),
+    meanMacroF1: Number(f1Stats.mean.toFixed(4)),
+    stdMacroF1: Number(f1Stats.std.toFixed(4)),
+    meanValLoss: Number(lossStats.mean.toFixed(4)),
+    stdValLoss: Number(lossStats.std.toFixed(4)),
+  };
+}
+
 export function trainMlpClassifier(
   datasetId: DatasetId,
   samples: MlpSample[],
   options: TrainingOptions = {}
 ): TrainedMlpModel {
+  const opts = normalizeTrainingOptions(options);
+  if (opts.splitStrategy === 'kfold_cv') {
+    const startTime = Date.now();
+    const { unique, duplicatesRemoved } = deduplicateSamples(samples);
+    if (unique.length < 4) {
+      throw new Error('At least 4 unique audio samples are required for K-fold cross-validation');
+    }
+    const classes = Array.from(new Set(unique.map((s) => s.className))).sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0
+    );
+    const numClasses = classes.length;
+    const folds = buildStratifiedFolds(unique, opts.cvFolds, createSeededRng(42));
+    const pooledMatrix: number[][] = Array.from({ length: numClasses }, () =>
+      Array.from({ length: numClasses }, () => 0)
+    );
+    const foldResults: CrossValidationFoldResult[] = [];
+    let bestCtx: TrainingContext | null = null;
+    let totalOutOfFold = 0;
+
+    for (let fIdx = 0; fIdx < folds.length; fIdx++) {
+      const valSamples = folds[fIdx];
+      const trainSamples: MlpSample[] = [];
+      for (let j = 0; j < folds.length; j++) {
+        if (j !== fIdx) trainSamples.push(...folds[j]);
+      }
+      const ctx = initTrainingContextFromSplit({
+        datasetId,
+        classes,
+        trainSamples,
+        valSamples,
+        spec: opts.spec,
+        epochs: opts.epochs,
+        batchSize: opts.batchSize,
+        learningRate: opts.learningRate,
+        splitStrategy: 'kfold_cv',
+        totalInputSamples: samples.length,
+        uniqueSamples: unique.length,
+        duplicatesRemoved,
+        leakageCount: countOverlapLeakage(trainSamples, valSamples),
+        seed: 42 + fIdx * 101,
+        startTime,
+      });
+      for (let epoch = 1; epoch <= ctx.epochs; epoch++) {
+        runSingleEpoch(ctx, epoch);
+      }
+      const { foldResult, predictions } = evaluateFoldMetrics(ctx);
+      foldResults.push({ fold: fIdx + 1, ...foldResult });
+      for (const p of predictions) {
+        pooledMatrix[p.actual][p.predicted]++;
+        totalOutOfFold++;
+      }
+      if (!bestCtx || foldResult.valLoss < evaluateSet(bestCtx.bestLayers, bestCtx.xTest, bestCtx.yTest, bestCtx.activations).loss) {
+        bestCtx = ctx;
+      }
+    }
+
+    const cvSummary = buildCvSummary(foldResults);
+    const selectedCtx = bestCtx!;
+    selectedCtx.leakageCount = foldResults.length > 0 ? 0 : selectedCtx.leakageCount;
+    return finalizeModel(selectedCtx, {
+      confusionMatrix: pooledMatrix,
+      cvSummary,
+      totalOutOfFoldSamples: totalOutOfFold,
+    });
+  }
+
   const ctx = initTrainingContext(datasetId, samples, options);
   for (let epoch = 1; epoch <= ctx.epochs; epoch++) {
     runSingleEpoch(ctx, epoch);
@@ -741,10 +1121,115 @@ export async function trainMlpClassifierAsync(
   samples: MlpSample[],
   options: TrainingOptions,
   callbacks: {
-    onEpoch?: (metric: EpochMetric, totalEpochs: number) => void;
+    onEpoch?: (
+      metric: EpochMetric,
+      totalEpochs: number,
+      meta?: { fold: number; totalFolds: number; currentStep: number; totalSteps: number }
+    ) => void;
     shouldStop?: () => boolean;
   } = {}
 ): Promise<{ model: TrainedMlpModel; stoppedEarly: boolean }> {
+  const opts = normalizeTrainingOptions(options);
+  if (opts.splitStrategy === 'kfold_cv') {
+    const startTime = Date.now();
+    const { unique, duplicatesRemoved } = deduplicateSamples(samples);
+    if (unique.length < 4) {
+      throw new Error('At least 4 unique audio samples are required for K-fold cross-validation');
+    }
+    const classes = Array.from(new Set(unique.map((s) => s.className))).sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0
+    );
+    const numClasses = classes.length;
+    const folds = buildStratifiedFolds(unique, opts.cvFolds, createSeededRng(42));
+    const totalFolds = folds.length;
+    const totalSteps = totalFolds * opts.epochs;
+    const pooledMatrix: number[][] = Array.from({ length: numClasses }, () =>
+      Array.from({ length: numClasses }, () => 0)
+    );
+    const foldResults: CrossValidationFoldResult[] = [];
+    let bestCtx: TrainingContext | null = null;
+    let bestFoldLoss = Infinity;
+    let lastCtx: TrainingContext | null = null;
+    let totalOutOfFold = 0;
+    let currentStep = 0;
+    let stoppedEarly = false;
+
+    for (let fIdx = 0; fIdx < totalFolds; fIdx++) {
+      if (callbacks.shouldStop?.()) {
+        stoppedEarly = true;
+        break;
+      }
+      const valSamples = folds[fIdx];
+      const trainSamples: MlpSample[] = [];
+      for (let j = 0; j < totalFolds; j++) {
+        if (j !== fIdx) trainSamples.push(...folds[j]);
+      }
+      const ctx = initTrainingContextFromSplit({
+        datasetId,
+        classes,
+        trainSamples,
+        valSamples,
+        spec: opts.spec,
+        epochs: opts.epochs,
+        batchSize: opts.batchSize,
+        learningRate: opts.learningRate,
+        splitStrategy: 'kfold_cv',
+        totalInputSamples: samples.length,
+        uniqueSamples: unique.length,
+        duplicatesRemoved,
+        leakageCount: countOverlapLeakage(trainSamples, valSamples),
+        seed: 42 + fIdx * 101,
+        startTime,
+      });
+      lastCtx = ctx;
+
+      for (let epoch = 1; epoch <= ctx.epochs; epoch++) {
+        if (callbacks.shouldStop?.()) {
+          stoppedEarly = true;
+          break;
+        }
+        const metric = runSingleEpoch(ctx, epoch);
+        currentStep++;
+        callbacks.onEpoch?.(metric, opts.epochs, {
+          fold: fIdx + 1,
+          totalFolds,
+          currentStep,
+          totalSteps,
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+
+      if (ctx.history.length > 0) {
+        const { foldResult, predictions } = evaluateFoldMetrics(ctx);
+        foldResults.push({ fold: fIdx + 1, ...foldResult });
+        for (const p of predictions) {
+          pooledMatrix[p.actual][p.predicted]++;
+          totalOutOfFold++;
+        }
+        if (!bestCtx || foldResult.valLoss < bestFoldLoss) {
+          bestCtx = ctx;
+          bestFoldLoss = foldResult.valLoss;
+        }
+      }
+
+      if (stoppedEarly) break;
+    }
+
+    const selectedCtx = bestCtx ?? lastCtx!;
+    if (foldResults.length > 0) {
+      const cvSummary = buildCvSummary(foldResults);
+      return {
+        model: finalizeModel(selectedCtx, {
+          confusionMatrix: pooledMatrix,
+          cvSummary,
+          totalOutOfFoldSamples: totalOutOfFold,
+        }),
+        stoppedEarly,
+      };
+    }
+    return { model: finalizeModel(selectedCtx), stoppedEarly };
+  }
+
   const ctx = initTrainingContext(datasetId, samples, options);
   let stoppedEarly = false;
 
@@ -754,7 +1239,12 @@ export async function trainMlpClassifierAsync(
       break;
     }
     const metric = runSingleEpoch(ctx, epoch);
-    callbacks.onEpoch?.(metric, ctx.epochs);
+    callbacks.onEpoch?.(metric, ctx.epochs, {
+      fold: 1,
+      totalFolds: 1,
+      currentStep: epoch,
+      totalSteps: ctx.epochs,
+    });
     await new Promise<void>((resolve) => setImmediate(resolve));
   }
 

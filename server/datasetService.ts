@@ -17,6 +17,7 @@ import {
   type MlpSample,
   type ModelArchitectureId,
   type PredictionResult,
+  type SplitStrategy,
   type TrainedMlpModel,
 } from './mlp.ts';
 import {
@@ -92,6 +93,12 @@ export interface TrainingJobStatus {
   jobId: string;
   datasetId: DatasetId;
   architectureId: ModelArchitectureId;
+  splitStrategy: SplitStrategy;
+  cvFolds: number;
+  currentFold: number;
+  totalFolds: number;
+  currentStep: number;
+  totalSteps: number;
   status: 'running' | 'completed' | 'stopped' | 'failed';
   currentEpoch: number;
   totalEpochs: number;
@@ -107,6 +114,15 @@ export interface TrainingJobStatus {
 const ROOT_DIR = process.cwd();
 const DATASET_DIR = path.join(ROOT_DIR, 'dataset');
 const AUDIO_DIR = path.join(DATASET_DIR, 'audio');
+const STATE_DIR = path.join(ROOT_DIR, 'data');
+const STATE_FILE = path.join(STATE_DIR, 'studio_state.json');
+
+interface PersistedStudioState {
+  version: number;
+  experiments: ExperimentRecord[];
+  predictionHistory: PredictionHistoryEntry[];
+  activityFeed: ActivityEvent[];
+}
 
 const audioCache = new Map<string, DecodedAudio>();
 const modelCache = new Map<DatasetId, TrainedMlpModel>();
@@ -125,6 +141,56 @@ function nextId(prefix: string): string {
   return `${prefix}-${Date.now()}-${idCounter++}`;
 }
 
+function loadPersistedState(): void {
+  try {
+    if (!fs.existsSync(STATE_FILE)) return;
+    const raw = fs.readFileSync(STATE_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as Partial<PersistedStudioState>;
+    if (Array.isArray(parsed.experiments)) {
+      for (const exp of parsed.experiments.slice(0, 40)) {
+        if (exp && typeof exp.id === 'string' && exp.model) {
+          // Backfill legacy records saved before splitStrategy fields existed
+          const m = exp.model as SerializedModelSummary;
+          if (!m.splitStrategy) m.splitStrategy = 'random_80_20';
+          if (typeof m.totalInputSamples !== 'number') m.totalInputSamples = m.trainSamples + m.testSamples;
+          if (typeof m.uniqueSamples !== 'number') m.uniqueSamples = m.totalInputSamples;
+          if (typeof m.duplicatesRemoved !== 'number') m.duplicatesRemoved = 0;
+          if (typeof m.leakageCount !== 'number') m.leakageCount = 0;
+          if (m.cvSummary === undefined) m.cvSummary = null;
+          experimentsStore.push(exp);
+        }
+      }
+    }
+    if (Array.isArray(parsed.predictionHistory)) {
+      predictionHistory.push(...parsed.predictionHistory.slice(0, 80));
+    }
+    if (Array.isArray(parsed.activityFeed)) {
+      activityFeed.push(...parsed.activityFeed.slice(0, 60));
+    }
+  } catch {
+    // Gracefully start fresh if state file is missing or unreadable
+  }
+}
+
+function persistState(): void {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    const payload: PersistedStudioState = {
+      version: 1,
+      experiments: experimentsStore,
+      predictionHistory,
+      activityFeed,
+    };
+    const tmpPath = `${STATE_FILE}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, STATE_FILE);
+  } catch {
+    // Avoid failing interactive requests if disk write encounters a transient issue
+  }
+}
+
+loadPersistedState();
+
 function recordActivity(
   type: ActivityEvent['type'],
   datasetId: DatasetId,
@@ -142,6 +208,7 @@ function recordActivity(
   if (activityFeed.length > 60) {
     activityFeed.length = 60;
   }
+  persistState();
 }
 
 export function resolveSafeAudioPath(relativePath: string): string {
@@ -345,6 +412,12 @@ export function serializeModel(model: TrainedMlpModel): SerializedModelSummary {
     macroF1: model.macroF1,
     weightedF1: model.weightedF1,
     durationMs: model.durationMs,
+    splitStrategy: model.splitStrategy,
+    totalInputSamples: model.totalInputSamples,
+    uniqueSamples: model.uniqueSamples,
+    duplicatesRemoved: model.duplicatesRemoved,
+    leakageCount: model.leakageCount,
+    cvSummary: model.cvSummary,
     history: model.history,
     perClassMetrics: model.perClassMetrics,
     confusionMatrix: model.confusionMatrix,
@@ -357,11 +430,17 @@ function saveExperimentInternal(
   stoppedEarly: boolean,
   customName?: string
 ): ExperimentRecord {
+  const splitTag =
+    summary.splitStrategy === 'kfold_cv' && summary.cvSummary
+      ? `${summary.cvSummary.k}-fold CV`
+      : summary.splitStrategy === 'random_80_20'
+        ? 'random 80/20'
+        : 'dedup 80/20';
   const record: ExperimentRecord = {
     id: nextId('exp'),
     name:
       customName?.trim() ||
-      `${summary.datasetId === 'datasetM2' ? 'Touch Gestures' : 'App Categories'} · ${summary.architectureName} (${summary.epochsTrained} ep)`,
+      `${summary.datasetId === 'datasetM2' ? 'Touch Gestures' : 'App Categories'} · ${summary.architectureName} (${splitTag})`,
     createdAt: new Date().toISOString(),
     datasetId: summary.datasetId,
     stoppedEarly,
@@ -371,6 +450,7 @@ function saveExperimentInternal(
   if (experimentsStore.length > 40) {
     experimentsStore.length = 40;
   }
+  persistState();
   return record;
 }
 
@@ -380,6 +460,8 @@ function getDefaultTrainingOptions(datasetId: DatasetId) {
     batchSize: 32,
     learningRate: 0.0025,
     architectureId: 'basic_mlp' as ModelArchitectureId,
+    splitStrategy: 'deduplicated_80_20' as SplitStrategy,
+    cvFolds: 5,
   };
 }
 
@@ -392,17 +474,20 @@ export function getOrTrainModel(datasetId: DatasetId): TrainedMlpModel {
   modelCache.set(datasetId, trained);
 
   const summary = serializeModel(trained);
-  saveExperimentInternal(
-    summary,
-    false,
-    `${datasetId === 'datasetM2' ? 'Touch Gestures' : 'App Categories'} · Baseline MLP`
-  );
-  recordActivity(
-    'training',
-    datasetId,
-    'Baseline MLP initialized',
-    `Trained ${summary.architectureName} (${summary.epochsTrained} epochs, ${(summary.testAccuracy * 100).toFixed(1)}% test accuracy)`
-  );
+  const hasSavedBaseline = experimentsStore.some((e) => e.datasetId === datasetId);
+  if (!hasSavedBaseline) {
+    saveExperimentInternal(
+      summary,
+      false,
+      `${datasetId === 'datasetM2' ? 'Touch Gestures' : 'App Categories'} · Baseline MLP (dedup 80/20)`
+    );
+    recordActivity(
+      'training',
+      datasetId,
+      'Baseline MLP initialized (deduplicated 80/20)',
+      `Trained ${summary.architectureName} on ${summary.uniqueSamples} unique samples (${(summary.testAccuracy * 100).toFixed(1)}% test accuracy, 0 leakage)`
+    );
+  }
   return trained;
 }
 
@@ -413,6 +498,8 @@ export function retrainModel(
     batchSize?: number;
     learningRate?: number;
     architectureId?: ModelArchitectureId;
+    splitStrategy?: SplitStrategy;
+    cvFolds?: number;
     experimentName?: string;
   }
 ): { model: SerializedModelSummary; experiment: ExperimentRecord } {
@@ -421,11 +508,15 @@ export function retrainModel(
   modelCache.set(datasetId, trained);
   const summary = serializeModel(trained);
   const experiment = saveExperimentInternal(summary, false, options.experimentName);
+  const splitLabel =
+    summary.splitStrategy === 'kfold_cv' && summary.cvSummary
+      ? `${summary.cvSummary.k}-fold CV ${(summary.cvSummary.meanValAccuracy * 100).toFixed(1)}% ± ${(summary.cvSummary.stdValAccuracy * 100).toFixed(1)}%`
+      : `Test Acc ${(summary.testAccuracy * 100).toFixed(1)}% (${summary.leakageCount} leaked)`;
   recordActivity(
     'training',
     datasetId,
     `Trained ${summary.architectureName}`,
-    `${summary.epochsTrained} epochs · Test Acc ${(summary.testAccuracy * 100).toFixed(1)}% · Macro F1 ${(summary.macroF1 * 100).toFixed(1)}%`
+    `${summary.epochsTrained} epochs · ${splitLabel} · Macro F1 ${(summary.macroF1 * 100).toFixed(1)}%`
   );
   return { model: summary, experiment };
 }
@@ -448,7 +539,7 @@ export function resetModelToBaseline(datasetId: DatasetId): {
     'training',
     datasetId,
     'Model reset to default Sequential MLP',
-    `Restored ${defaults.epochs} epochs, lr=${defaults.learningRate}, batch=${defaults.batchSize}`
+    `Restored deduplicated 80/20 · ${defaults.epochs} epochs, lr=${defaults.learningRate}, batch=${defaults.batchSize}`
   );
   return { model: summary, experiment };
 }
@@ -460,6 +551,8 @@ export function startAsyncTraining(
     batchSize?: number;
     learningRate?: number;
     architectureId?: ModelArchitectureId;
+    splitStrategy?: SplitStrategy;
+    cvFolds?: number;
     experimentName?: string;
   }
 ): TrainingJobStatus {
@@ -467,13 +560,28 @@ export function startAsyncTraining(
     options.architectureId && options.architectureId in MODEL_ARCHITECTURES
       ? options.architectureId
       : 'basic_mlp';
+  const splitStrategy: SplitStrategy =
+    options.splitStrategy === 'random_80_20' ||
+    options.splitStrategy === 'kfold_cv' ||
+    options.splitStrategy === 'deduplicated_80_20'
+      ? options.splitStrategy
+      : 'deduplicated_80_20';
+  const cvFolds = Math.max(2, Math.min(10, Math.round(options.cvFolds ?? 5)));
+  const totalFolds = splitStrategy === 'kfold_cv' ? cvFolds : 1;
   const totalEpochs = Math.max(5, Math.min(350, options.epochs ?? 120));
+  const totalSteps = totalFolds * totalEpochs;
   const jobId = nextId('job');
 
   const job: InternalJob = {
     jobId,
     datasetId,
     architectureId: archId,
+    splitStrategy,
+    cvFolds,
+    currentFold: 1,
+    totalFolds,
+    currentStep: 0,
+    totalSteps,
     status: 'running',
     currentEpoch: 0,
     totalEpochs,
@@ -488,11 +596,18 @@ export function startAsyncTraining(
   };
   trainingJobs.set(jobId, job);
 
+  const strategyDesc =
+    splitStrategy === 'kfold_cv'
+      ? `${cvFolds}-fold stratified CV`
+      : splitStrategy === 'random_80_20'
+        ? 'random 80/20 (legacy)'
+        : 'deduplicated 80/20';
+
   recordActivity(
     'training',
     datasetId,
     `Training started (${MODEL_ARCHITECTURES[archId].name})`,
-    `${totalEpochs} target epochs · batch ${options.batchSize ?? 32} · lr ${options.learningRate ?? 0.0025}`
+    `${strategyDesc} · ${totalEpochs} epochs · batch ${options.batchSize ?? 32} · lr ${options.learningRate ?? 0.0025}`
   );
 
   // Start async loop outside request cycle
@@ -502,9 +617,20 @@ export function startAsyncTraining(
       const { model: trained, stoppedEarly } = await trainMlpClassifierAsync(
         datasetId,
         samples,
-        { ...options, epochs: totalEpochs, architectureId: archId },
+        { ...options, epochs: totalEpochs, architectureId: archId, splitStrategy, cvFolds },
         {
-          onEpoch: (metric) => {
+          onEpoch: (metric, _totalEpochs, meta) => {
+            if (meta) {
+              if (meta.fold !== job.currentFold) {
+                job.history = [];
+              }
+              job.currentFold = meta.fold;
+              job.totalFolds = meta.totalFolds;
+              job.currentStep = meta.currentStep;
+              job.totalSteps = meta.totalSteps;
+            } else {
+              job.currentStep = metric.epoch;
+            }
             job.currentEpoch = metric.epoch;
             job.latestMetric = metric;
             job.history.push(metric);
@@ -519,13 +645,17 @@ export function startAsyncTraining(
         const exp = saveExperimentInternal(summary, stoppedEarly, options.experimentName);
         job.model = summary;
         job.experiment = exp;
+        job.history = summary.history;
         job.status = stoppedEarly ? 'stopped' : 'completed';
         job.finishedAt = new Date().toISOString();
+        const resultDesc = summary.cvSummary
+          ? `${summary.cvSummary.k}-fold CV ${(summary.cvSummary.meanValAccuracy * 100).toFixed(1)}% ± ${(summary.cvSummary.stdValAccuracy * 100).toFixed(1)}%`
+          : `Test Acc ${(summary.testAccuracy * 100).toFixed(1)}% (${summary.leakageCount} leaked)`;
         recordActivity(
           'training',
           datasetId,
           stoppedEarly ? 'Training stopped early (best checkpoint kept)' : 'Training completed',
-          `${summary.epochsTrained}/${totalEpochs} epochs · Test Acc ${(summary.testAccuracy * 100).toFixed(1)}%`
+          `${summary.epochsTrained}/${totalEpochs} epochs · ${resultDesc}`
         );
       } else {
         job.status = 'stopped';
@@ -546,6 +676,12 @@ function serializeJob(job: InternalJob): TrainingJobStatus {
     jobId: job.jobId,
     datasetId: job.datasetId,
     architectureId: job.architectureId,
+    splitStrategy: job.splitStrategy,
+    cvFolds: job.cvFolds,
+    currentFold: job.currentFold,
+    totalFolds: job.totalFolds,
+    currentStep: job.currentStep,
+    totalSteps: job.totalSteps,
     status: job.status,
     currentEpoch: job.currentEpoch,
     totalEpochs: job.totalEpochs,
@@ -590,6 +726,7 @@ export function deleteExperiment(id: string): boolean {
   const idx = experimentsStore.findIndex((e) => e.id === id);
   if (idx < 0) return false;
   experimentsStore.splice(idx, 1);
+  persistState();
   return true;
 }
 

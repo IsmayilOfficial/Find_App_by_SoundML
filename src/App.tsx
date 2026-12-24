@@ -36,6 +36,7 @@ import type {
   NavRoute,
   PredictionHistoryEntry,
   PredictionResult,
+  SplitStrategy,
   TestFileEntry,
   TrainingJobStatus,
 } from './types';
@@ -225,7 +226,7 @@ export function App() {
     if (overview) {
       void refreshDiagnostics(overview.datasetId, selectedAnalystExpId, activeSample, activePrediction);
     }
-  }, [overview?.model.testAccuracy, overview?.model.epochsTrained, overview?.datasetId, selectedAnalystExpId, activePrediction]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [overview?.model.testAccuracy, overview?.model.epochsTrained, overview?.model.splitStrategy, overview?.model.leakageCount, overview?.datasetId, selectedAnalystExpId, activePrediction]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Cleanup polling interval on unmount
   useEffect(() => {
@@ -280,6 +281,8 @@ export function App() {
     batchSize: number;
     learningRate: number;
     architectureId: ModelArchitectureId;
+    splitStrategy: SplitStrategy;
+    cvFolds?: number;
     experimentName?: string;
   }) => {
     if (pollTimerRef.current !== null) {

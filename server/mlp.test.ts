@@ -2,6 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   computeClassificationMetrics,
+  countOverlapLeakage,
+  deduplicateSamples,
   predictWithMlp,
   trainMlpClassifier,
   trainMlpClassifierAsync,
@@ -81,5 +83,62 @@ describe('MLP classifier & metrics', () => {
     assert.equal(stoppedEarly, true);
     assert.equal(model.architectureId, 'compact_mlp');
     assert.equal(model.epochsTrained, 8);
+  });
+
+  it('deduplicates repeated fold+filename entries and eliminates train/val leakage', () => {
+    const base = generateSeparableSamples(6);
+    const duplicated = [...base, ...base.map((s, idx) => ({ ...s, id: `dup-${idx}` })), ...base.map((s, idx) => ({ ...s, id: `dup2-${idx}` }))];
+
+    const dedup = deduplicateSamples(duplicated);
+    assert.equal(dedup.unique.length, base.length);
+    assert.equal(dedup.duplicatesRemoved, base.length * 2);
+
+    const leakedCount = countOverlapLeakage(duplicated.slice(0, 18), duplicated.slice(18));
+    assert.ok(leakedCount > 0);
+
+    const legacyModel = trainMlpClassifier('datasetM2', duplicated, {
+      epochs: 15,
+      batchSize: 16,
+      splitStrategy: 'random_80_20',
+    });
+    assert.equal(legacyModel.splitStrategy, 'random_80_20');
+    assert.ok(legacyModel.leakageCount > 0, 'Expected random_80_20 to detect duplicate leakage');
+
+    const cleanModel = trainMlpClassifier('datasetM2', duplicated, {
+      epochs: 15,
+      batchSize: 16,
+      splitStrategy: 'deduplicated_80_20',
+    });
+    assert.equal(cleanModel.splitStrategy, 'deduplicated_80_20');
+    assert.equal(cleanModel.leakageCount, 0);
+    assert.equal(cleanModel.duplicatesRemoved, base.length * 2);
+    assert.equal(cleanModel.uniqueSamples, base.length);
+  });
+
+  it('runs stratified K-fold cross-validation with pooled out-of-fold confusion matrix', () => {
+    const base = generateSeparableSamples(10);
+    const duplicated = [...base, ...base.slice(0, 8).map((s, idx) => ({ ...s, id: `dup-${idx}` }))];
+    const model = trainMlpClassifier('datasetM2', duplicated, {
+      epochs: 20,
+      batchSize: 16,
+      architectureId: 'compact_mlp',
+      splitStrategy: 'kfold_cv',
+      cvFolds: 5,
+    });
+
+    assert.equal(model.splitStrategy, 'kfold_cv');
+    assert.equal(model.leakageCount, 0);
+    assert.equal(model.duplicatesRemoved, 8);
+    assert.ok(model.cvSummary !== null);
+    assert.equal(model.cvSummary.k, 5);
+    assert.equal(model.cvSummary.folds.length, 5);
+
+    const cmSum = model.confusionMatrix.reduce(
+      (sum, row) => sum + row.reduce((rowSum, val) => rowSum + val, 0),
+      0
+    );
+    assert.equal(cmSum, base.length);
+    assert.equal(model.testSamples, base.length);
+    assert.ok(model.cvSummary.meanValAccuracy >= 0.8);
   });
 });

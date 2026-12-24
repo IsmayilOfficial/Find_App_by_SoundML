@@ -1,10 +1,12 @@
 import type {
   ClassMetric,
+  CrossValidationSummary,
   DatasetId,
   EpochMetric,
   ModelArchitectureId,
   ModelArchitectureLayer,
   PredictionResult,
+  SplitStrategy,
 } from './mlp.ts';
 import type { WavProperties } from './audio.ts';
 
@@ -31,6 +33,12 @@ export interface SerializedModelSummary {
   macroF1: number;
   weightedF1: number;
   durationMs: number;
+  splitStrategy: SplitStrategy;
+  totalInputSamples: number;
+  uniqueSamples: number;
+  duplicatesRemoved: number;
+  leakageCount: number;
+  cvSummary: CrossValidationSummary | null;
   history: EpochMetric[];
   perClassMetrics: ClassMetric[];
   confusionMatrix: number[][];
@@ -309,18 +317,29 @@ export function generateDiagnosticReport(params: {
   const trainPct = (model.trainAccuracy * 100).toFixed(1);
   const macroF1Pct = (model.macroF1 * 100).toFixed(1);
 
+  const splitLabel =
+    model.splitStrategy === 'kfold_cv' && model.cvSummary
+      ? `${model.cvSummary.k}-fold stratified CV`
+      : model.splitStrategy === 'random_80_20'
+        ? 'random 80/20 (legacy)'
+        : 'deduplicated stratified 80/20';
+  const hasLeakage = (model.leakageCount ?? 0) > 0;
+
   let overallStatus: 'healthy' | 'attention' | 'critical' = 'healthy';
   if (model.testAccuracy < 0.6 || quality.healthScore < 60) {
     overallStatus = 'critical';
-  } else if (model.testAccuracy < 0.8 || genGap > 0.15 || quality.healthScore < 80) {
+  } else if (hasLeakage || model.testAccuracy < 0.8 || genGap > 0.15 || quality.healthScore < 80) {
     overallStatus = 'attention';
   }
 
-  const headline =
-    overallStatus === 'healthy'
-      ? `${model.architectureName} achieves ${testPct}% test accuracy with balanced macro F1 (${macroF1Pct}%).`
+  const headline = hasLeakage
+    ? `Train/validation leakage detected: ${model.leakageCount} validation sample(s) also appear in training under ${splitLabel}, likely inflating ${testPct}% accuracy.`
+    : overallStatus === 'healthy'
+      ? model.cvSummary
+        ? `${model.architectureName} achieves ${(model.cvSummary.meanValAccuracy * 100).toFixed(1)}% ± ${(model.cvSummary.stdValAccuracy * 100).toFixed(1)}% across ${splitLabel} with zero leakage.`
+        : `${model.architectureName} achieves ${testPct}% test accuracy on ${splitLabel} with balanced macro F1 (${macroF1Pct}%).`
       : overallStatus === 'attention'
-        ? `Model reaches ${testPct}% test accuracy, with measurable generalization gap or class skew to address.`
+        ? `Model reaches ${testPct}% test accuracy on ${splitLabel}, with measurable generalization gap or class skew to address.`
         : `Performance (${testPct}% test accuracy) or data health (${quality.healthScore}/100) indicates structural bottlenecks.`;
 
   // Confusion insights from off-diagonal counts
@@ -378,6 +397,15 @@ export function generateDiagnosticReport(params: {
 
   // Data quality alerts
   const dataQualityAlerts: string[] = [];
+  if (hasLeakage) {
+    dataQualityAlerts.push(
+      `Active leakage warning: ${model.leakageCount} of ${model.testSamples} validation sample(s) overlap with the training set under ${splitLabel}. Switch to deduplicated 80/20 or K-fold CV for an honest benchmark.`
+    );
+  } else if (model.duplicatesRemoved > 0) {
+    dataQualityAlerts.push(
+      `Deduplication active: ${model.duplicatesRemoved} duplicate row(s) were removed before splitting (${model.uniqueSamples}/${model.totalInputSamples} unique clips retained, 0 train/val overlap).`
+    );
+  }
   if (quality.missingFiles.length > 0) {
     dataQualityAlerts.push(
       `${quality.missingFiles.length} CSV row(s) point to missing .wav files on disk and were excluded from feature extraction.`
@@ -385,7 +413,7 @@ export function generateDiagnosticReport(params: {
   }
   if (quality.duplicateRecordCount > 0) {
     dataQualityAlerts.push(
-      `${quality.duplicateRecordCount} repeated fold/filename entries detected across ${quality.duplicateGroups.length} group(s), which can cause train/validation leakage under random 80/20 splitting.`
+      `${quality.duplicateRecordCount} repeated fold/filename entries exist across ${quality.duplicateGroups.length} group(s) in the raw CSV, which leak across random 80/20 splits.`
     );
   }
   if (quality.outliers.length > 0) {
@@ -399,6 +427,14 @@ export function generateDiagnosticReport(params: {
 
   // Hyperparameter recommendations based strictly on measured curves
   const hyperparameterRecommendations: DiagnosticReport['hyperparameterRecommendations'] = [];
+  if (hasLeakage) {
+    hyperparameterRecommendations.push({
+      parameter: 'splitStrategy',
+      currentValue: 'random_80_20',
+      suggestedValue: 'deduplicated_80_20 or kfold_cv (k=5)',
+      rationale: `${model.leakageCount} duplicate sample(s) overlapped between train and validation folds. Remove duplicates or run stratified K-fold CV before tuning hyperparameters.`,
+    });
+  }
   if (genGap > 0.14) {
     hyperparameterRecommendations.push({
       parameter: 'architectureId / epochs',
@@ -456,14 +492,20 @@ export function generateDiagnosticReport(params: {
 
   const measuredHighlights = [
     {
-      label: 'Test Accuracy',
-      value: `${testPct}%`,
-      context: `Best checkpoint at epoch ${model.bestEpoch}/${model.epochsTrained}`,
+      label: model.cvSummary ? `CV Accuracy (${model.cvSummary.k}-Fold)` : 'Test Accuracy',
+      value: model.cvSummary
+        ? `${(model.cvSummary.meanValAccuracy * 100).toFixed(1)}% ± ${(model.cvSummary.stdValAccuracy * 100).toFixed(1)}%`
+        : `${testPct}%`,
+      context: hasLeakage
+        ? `${model.leakageCount} overlapping val sample(s) · leak-inflated`
+        : `Best checkpoint epoch ${model.bestEpoch}/${model.epochsTrained} · ${splitLabel}`,
     },
     {
       label: 'Macro F1 Score',
-      value: `${macroF1Pct}%`,
-      context: `Weighted F1 ${(model.weightedF1 * 100).toFixed(1)}% across ${model.classes.length} classes`,
+      value: model.cvSummary
+        ? `${(model.cvSummary.meanMacroF1 * 100).toFixed(1)}% ± ${(model.cvSummary.stdMacroF1 * 100).toFixed(1)}%`
+        : `${macroF1Pct}%`,
+      context: `Pooled weighted F1 ${(model.weightedF1 * 100).toFixed(1)}% across ${model.classes.length} classes`,
     },
     {
       label: 'Dataset Health',
@@ -471,9 +513,9 @@ export function generateDiagnosticReport(params: {
       context: `${quality.validFiles}/${quality.totalRows} valid WAVs · ${quality.duplicateRecordCount} duplicates`,
     },
     {
-      label: 'Generalization Gap',
-      value: `${(genGap * 100).toFixed(1)} pts`,
-      context: `Train ${trainPct}% vs Test ${testPct}%`,
+      label: 'Duplicate Leakage',
+      value: hasLeakage ? `${model.leakageCount} leaked` : '0 leaked',
+      context: `${model.uniqueSamples}/${model.totalInputSamples} unique · ${model.duplicatesRemoved} deduplicated`,
     },
   ];
 
@@ -483,6 +525,14 @@ export function generateDiagnosticReport(params: {
     ``,
     `## Measured Model Performance`,
     `- Architecture: ${model.architectureName} (${model.totalParams.toLocaleString()} params)`,
+    `- Evaluation Protocol: ${splitLabel} (${model.uniqueSamples}/${model.totalInputSamples} unique samples, ${model.leakageCount} leaked)`,
+    ...(model.cvSummary
+      ? [
+          `- Cross-Validation Accuracy: ${(model.cvSummary.meanValAccuracy * 100).toFixed(1)}% ± ${(model.cvSummary.stdValAccuracy * 100).toFixed(1)}%`,
+          `- Cross-Validation Macro F1: ${(model.cvSummary.meanMacroF1 * 100).toFixed(1)}% ± ${(model.cvSummary.stdMacroF1 * 100).toFixed(1)}%`,
+          `- Cross-Validation Val Loss: ${model.cvSummary.meanValLoss.toFixed(4)} ± ${model.cvSummary.stdValLoss.toFixed(4)}`,
+        ]
+      : []),
     `- Train Accuracy: ${trainPct}% | Test Accuracy: ${testPct}%`,
     `- Macro Precision: ${(model.macroPrecision * 100).toFixed(1)}% | Macro Recall: ${(model.macroRecall * 100).toFixed(1)}% | Macro F1: ${macroF1Pct}%`,
     `- Validation Loss: ${model.finalTestLoss.toFixed(4)} (Best Epoch ${model.bestEpoch}/${model.epochsTrained})`,

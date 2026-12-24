@@ -1,10 +1,12 @@
 import React, { useState } from 'react';
 import {
+  AlertTriangle,
   BookmarkPlus,
   Cpu,
   Layers,
   Play,
   RotateCcw,
+  ShieldCheck,
   Square,
 } from 'lucide-react';
 import type {
@@ -12,6 +14,7 @@ import type {
   DatasetOverview,
   ExperimentRecord,
   ModelArchitectureId,
+  SplitStrategy,
   TrainingJobStatus,
 } from '../types';
 import { ConfusionMatrixGrid, TrainingHistorySvgChart } from '../components/charts/TrainingCharts';
@@ -25,6 +28,8 @@ interface MlLabViewProps {
     batchSize: number;
     learningRate: number;
     architectureId: ModelArchitectureId;
+    splitStrategy: SplitStrategy;
+    cvFolds?: number;
     experimentName?: string;
   }) => void;
   onStopTraining: () => void;
@@ -47,15 +52,26 @@ export function MlLabView({
   const [batchSize, setBatchSize] = useState<number>(32);
   const [learningRate, setLearningRate] = useState<number>(0.0025);
   const [architectureId, setArchitectureId] = useState<ModelArchitectureId>('basic_mlp');
+  const [splitStrategy, setSplitStrategy] = useState<SplitStrategy>('deduplicated_80_20');
+  const [cvFolds, setCvFolds] = useState<number>(5);
   const [experimentName, setExperimentName] = useState<string>('');
   const [snapshotSavedMsg, setSnapshotSavedMsg] = useState<string | null>(null);
 
   const isRunning = trainingJob?.status === 'running';
   const liveHistory = isRunning && trainingJob.history.length > 0 ? trainingJob.history : model.history;
   const progressPct =
-    isRunning && trainingJob.totalEpochs > 0
-      ? Math.round((trainingJob.currentEpoch / trainingJob.totalEpochs) * 100)
-      : 0;
+    isRunning && trainingJob.totalSteps > 0
+      ? Math.round((trainingJob.currentStep / trainingJob.totalSteps) * 100)
+      : isRunning && trainingJob.totalEpochs > 0
+        ? Math.round((trainingJob.currentEpoch / trainingJob.totalEpochs) * 100)
+        : 0;
+
+  const splitBadgeText =
+    model.splitStrategy === 'kfold_cv' && model.cvSummary
+      ? `${model.cvSummary.k}-Fold Stratified CV`
+      : model.splitStrategy === 'random_80_20'
+        ? 'Random 80/20 (Legacy)'
+        : 'Deduplicated 80/20';
 
   const archList: ArchitectureSpec[] = Object.values(architectures);
   const selectedArch = architectures[architectureId] ?? archList[0];
@@ -112,6 +128,53 @@ export function MlLabView({
                 <p className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
                   {selectedArch.description}
                 </p>
+              )}
+            </div>
+
+            <div className={splitStrategy === 'kfold_cv' ? 'grid grid-cols-3 gap-3' : ''}>
+              <div className={splitStrategy === 'kfold_cv' ? 'col-span-2' : ''}>
+                <label
+                  htmlFor="split-select"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Validation Split Strategy
+                </label>
+                <select
+                  id="split-select"
+                  data-testid="split-strategy-select"
+                  value={splitStrategy}
+                  disabled={isRunning}
+                  onChange={(e) => setSplitStrategy(e.target.value as SplitStrategy)}
+                  className="w-full rounded-lg border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1017] px-3 py-2 text-xs text-slate-900 dark:text-slate-100 focus:outline-none focus:border-violet-500"
+                >
+                  <option value="deduplicated_80_20">Deduplicated 80/20 (Recommended)</option>
+                  <option value="kfold_cv">Stratified K-Fold Cross-Validation</option>
+                  <option value="random_80_20">Random 80/20 (Legacy — Leakage Check)</option>
+                </select>
+              </div>
+              {splitStrategy === 'kfold_cv' && (
+                <div>
+                  <label
+                    htmlFor="cv-folds-select"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Folds (K)
+                  </label>
+                  <select
+                    id="cv-folds-select"
+                    data-testid="cv-folds-select"
+                    value={cvFolds}
+                    disabled={isRunning}
+                    onChange={(e) => setCvFolds(Number(e.target.value))}
+                    className="w-full rounded-lg border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#0D1017] px-2.5 py-2 font-mono text-xs tabular-nums text-slate-900 dark:text-slate-100"
+                  >
+                    {[3, 5, 10].map((k) => (
+                      <option key={k} value={k}>
+                        {k}-Fold
+                      </option>
+                    ))}
+                  </select>
+                </div>
               )}
             </div>
 
@@ -210,6 +273,8 @@ export function MlLabView({
                     batchSize,
                     learningRate,
                     architectureId,
+                    splitStrategy,
+                    cvFolds: splitStrategy === 'kfold_cv' ? cvFolds : undefined,
                     experimentName: experimentName.trim() || undefined,
                   })
                 }
@@ -265,8 +330,10 @@ export function MlLabView({
               <div className="flex items-center justify-between text-xs font-mono tabular-nums">
                 <span className="font-semibold text-slate-700 dark:text-slate-200">
                   {trainingJob.status === 'running'
-                    ? `Epoch ${trainingJob.currentEpoch} / ${trainingJob.totalEpochs}`
-                    : `Last Job: ${trainingJob.status} (${trainingJob.currentEpoch} epochs)`}
+                    ? trainingJob.totalFolds > 1
+                      ? `Fold ${trainingJob.currentFold}/${trainingJob.totalFolds} · Ep ${trainingJob.currentEpoch}/${trainingJob.totalEpochs}`
+                      : `Epoch ${trainingJob.currentEpoch} / ${trainingJob.totalEpochs}`
+                    : `Last Job: ${trainingJob.status} (${trainingJob.currentEpoch} ep${trainingJob.totalFolds > 1 ? ` × ${trainingJob.totalFolds} folds` : ''})`}
                 </span>
                 <span className="text-violet-600 dark:text-violet-400">
                   {trainingJob.latestMetric
@@ -351,8 +418,119 @@ export function MlLabView({
               </div>
             </div>
           </div>
+
+          {/* Data Leakage & Split Integrity Callout */}
+          <div
+            data-testid="leakage-banner"
+            className={`md:col-span-2 flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs ${
+              model.leakageCount > 0
+                ? 'border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-200'
+                : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+            }`}
+          >
+            <div className="flex items-center gap-2.5">
+              {model.leakageCount > 0 ? (
+                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-500" />
+              ) : (
+                <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-500" />
+              )}
+              <div>
+                <span className="font-semibold">{splitBadgeText}</span>
+                <span className="mx-1.5 opacity-50">·</span>
+                {model.leakageCount > 0 ? (
+                  <span>
+                    <strong>{model.leakageCount}</strong> of {model.testSamples} validation sample(s) overlap with training (duplicate leakage detected).
+                  </span>
+                ) : (
+                  <span>
+                    0 train/val overlap · {model.uniqueSamples}/{model.totalInputSamples} unique clips
+                    {model.duplicatesRemoved > 0 ? ` (${model.duplicatesRemoved} duplicates removed)` : ''}
+                  </span>
+                )}
+              </div>
+            </div>
+            {model.cvSummary && (
+              <div className="font-mono font-semibold tabular-nums">
+                CV {(model.cvSummary.meanValAccuracy * 100).toFixed(1)}% ± {(model.cvSummary.stdValAccuracy * 100).toFixed(1)}%
+              </div>
+            )}
+          </div>
         </div>
       </section>
+
+      {/* K-Fold Cross-Validation Breakdown Table */}
+      {model.cvSummary && (
+        <section
+          data-testid="cv-summary-panel"
+          className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#12151C] p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100">
+                {model.cvSummary.k}-Fold Stratified Cross-Validation Results
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Standardization fit strictly inside each fold&apos;s training split · Best fold deployed for inference
+              </p>
+            </div>
+            <div className="font-mono text-xs tabular-nums text-violet-600 dark:text-violet-400 font-semibold">
+              Mean Acc {(model.cvSummary.meanValAccuracy * 100).toFixed(1)}% ± {(model.cvSummary.stdValAccuracy * 100).toFixed(1)}%
+            </div>
+          </div>
+
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-slate-200 dark:border-white/[0.08] text-slate-500 dark:text-slate-400">
+                  <th className="py-2 pr-3 font-medium">Fold</th>
+                  <th className="py-2 px-2 font-medium text-right">Train</th>
+                  <th className="py-2 px-2 font-medium text-right">Val</th>
+                  <th className="py-2 px-2 font-medium text-right">Best Ep</th>
+                  <th className="py-2 px-2 font-medium text-right">Val Acc</th>
+                  <th className="py-2 px-2 font-medium text-right">Macro F1</th>
+                  <th className="py-2 pl-2 font-medium text-right">Val Loss</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-white/[0.05] font-mono tabular-nums">
+                {model.cvSummary.folds.map((f) => (
+                  <tr key={f.fold}>
+                    <td className="py-2 pr-3 font-medium text-slate-800 dark:text-slate-200">
+                      Fold {f.fold}
+                    </td>
+                    <td className="py-2 px-2 text-right text-slate-500">{f.trainSamples}</td>
+                    <td className="py-2 px-2 text-right text-slate-500">{f.valSamples}</td>
+                    <td className="py-2 px-2 text-right text-slate-500">{f.bestEpoch}</td>
+                    <td className="py-2 px-2 text-right font-semibold text-violet-600 dark:text-violet-400">
+                      {(f.valAccuracy * 100).toFixed(1)}%
+                    </td>
+                    <td className="py-2 px-2 text-right text-blue-600 dark:text-blue-400">
+                      {(f.macroF1 * 100).toFixed(1)}%
+                    </td>
+                    <td className="py-2 pl-2 text-right text-slate-600 dark:text-slate-300">
+                      {f.valLoss.toFixed(4)}
+                    </td>
+                  </tr>
+                ))}
+                <tr className="bg-slate-50 dark:bg-white/[0.03] font-semibold">
+                  <td className="py-2 pr-3 font-sans text-slate-900 dark:text-slate-100">Mean ± Std</td>
+                  <td className="py-2 px-2 text-right text-slate-500">--</td>
+                  <td className="py-2 px-2 text-right text-slate-500">{model.testSamples}</td>
+                  <td className="py-2 px-2 text-right text-slate-500">--</td>
+                  <td className="py-2 px-2 text-right text-violet-600 dark:text-violet-400">
+                    {(model.cvSummary.meanValAccuracy * 100).toFixed(1)}% ± {(model.cvSummary.stdValAccuracy * 100).toFixed(1)}%
+                  </td>
+                  <td className="py-2 px-2 text-right text-blue-600 dark:text-blue-400">
+                    {(model.cvSummary.meanMacroF1 * 100).toFixed(1)}% ± {(model.cvSummary.stdMacroF1 * 100).toFixed(1)}%
+                  </td>
+                  <td className="py-2 pl-2 text-right text-slate-700 dark:text-slate-200">
+                    {model.cvSummary.meanValLoss.toFixed(4)} ± {model.cvSummary.stdValLoss.toFixed(4)}
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
 
       {/* Confusion Matrix + Per-Class Precision/Recall/F1 */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
@@ -362,7 +540,9 @@ export function MlLabView({
               Validation Confusion Matrix
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Evaluated on {model.testSamples} held-out validation samples (80/20 split)
+              {model.cvSummary
+                ? `Pooled out-of-fold predictions across ${model.testSamples} unique samples (${model.cvSummary.k}-fold CV)`
+                : `Evaluated on ${model.testSamples} held-out validation samples (${splitBadgeText})`}
             </p>
           </div>
           <ConfusionMatrixGrid classes={model.classes} matrix={model.confusionMatrix} />
@@ -472,8 +652,8 @@ export function MlLabView({
               <thead>
                 <tr className="border-b border-slate-200 dark:border-white/[0.08] text-slate-500 dark:text-slate-400">
                   <th className="py-2 pr-2 font-medium">Run</th>
-                  <th className="py-2 px-2 font-medium">Arch</th>
-                  <th className="py-2 px-2 font-medium text-right">Epochs</th>
+                  <th className="py-2 px-2 font-medium">Split</th>
+                  <th className="py-2 px-2 font-medium text-right">Leaked</th>
                   <th className="py-2 px-2 font-medium text-right">Val Acc</th>
                   <th className="py-2 pl-2 font-medium text-right">Macro F1</th>
                 </tr>
@@ -485,10 +665,18 @@ export function MlLabView({
                       {exp.name}
                     </td>
                     <td className="py-2 px-2 font-mono text-[11px] text-slate-500">
-                      {exp.model.architectureId}
+                      {exp.model.splitStrategy === 'kfold_cv'
+                        ? `${exp.model.cvSummary?.k ?? 5}-fold`
+                        : exp.model.splitStrategy === 'random_80_20'
+                          ? 'random'
+                          : 'dedup'}
                     </td>
-                    <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-500">
-                      {exp.model.epochsTrained}
+                    <td
+                      className={`py-2 px-2 text-right font-mono tabular-nums ${
+                        exp.model.leakageCount > 0 ? 'text-amber-500 font-semibold' : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      {exp.model.leakageCount}
                     </td>
                     <td className="py-2 px-2 text-right font-mono tabular-nums font-semibold text-blue-600 dark:text-blue-400">
                       {(exp.model.testAccuracy * 100).toFixed(1)}%

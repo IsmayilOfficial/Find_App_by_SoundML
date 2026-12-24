@@ -23,7 +23,7 @@ import {
   stopTrainingJob,
   type DatasetId,
 } from './server/datasetService.ts';
-import type { ModelArchitectureId } from './server/mlp.ts';
+import type { ModelArchitectureId, SplitStrategy } from './server/mlp.ts';
 
 const PORT = Number(process.env.PORT || 3000);
 const HOST = '0.0.0.0';
@@ -36,6 +36,18 @@ function parseDatasetId(raw: unknown): DatasetId {
 function parseArchitectureId(raw: unknown): ModelArchitectureId {
   if (raw === 'compact_mlp' || raw === 'deep_mlp') return raw;
   return 'basic_mlp';
+}
+
+function parseSplitStrategy(raw: unknown): SplitStrategy {
+  if (raw === 'random_80_20' || raw === 'kfold_cv' || raw === 'deduplicated_80_20') {
+    return raw;
+  }
+  return 'deduplicated_80_20';
+}
+
+function parseCvFolds(raw: unknown): number | undefined {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return undefined;
+  return Math.max(2, Math.min(10, Math.round(raw)));
 }
 
 async function startServer() {
@@ -184,12 +196,16 @@ async function startServer() {
       const batchSize = typeof req.body?.batchSize === 'number' ? req.body.batchSize : undefined;
       const learningRate = typeof req.body?.learningRate === 'number' ? req.body.learningRate : undefined;
       const architectureId = parseArchitectureId(req.body?.architectureId);
+      const splitStrategy = parseSplitStrategy(req.body?.splitStrategy);
+      const cvFolds = parseCvFolds(req.body?.cvFolds);
       const experimentName = typeof req.body?.experimentName === 'string' ? req.body.experimentName : undefined;
       const { model, experiment } = retrainModel(datasetId, {
         epochs,
         batchSize,
         learningRate,
         architectureId,
+        splitStrategy,
+        cvFolds,
         experimentName,
       });
       res.json({ model, experiment });
@@ -205,12 +221,16 @@ async function startServer() {
       const batchSize = typeof req.body?.batchSize === 'number' ? req.body.batchSize : undefined;
       const learningRate = typeof req.body?.learningRate === 'number' ? req.body.learningRate : undefined;
       const architectureId = parseArchitectureId(req.body?.architectureId);
+      const splitStrategy = parseSplitStrategy(req.body?.splitStrategy);
+      const cvFolds = parseCvFolds(req.body?.cvFolds);
       const experimentName = typeof req.body?.experimentName === 'string' ? req.body.experimentName : undefined;
       const job = startAsyncTraining(datasetId, {
         epochs,
         batchSize,
         learningRate,
         architectureId,
+        splitStrategy,
+        cvFolds,
         experimentName,
       });
       res.json(job);

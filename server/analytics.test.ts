@@ -58,6 +58,12 @@ describe('dataset quality & deterministic diagnostics', () => {
       macroF1: 0.7,
       weightedF1: 0.7,
       durationMs: 420,
+      splitStrategy: 'deduplicated_80_20',
+      totalInputSamples: 100,
+      uniqueSamples: 100,
+      duplicatesRemoved: 0,
+      leakageCount: 0,
+      cvSummary: null,
       history: [],
       perClassMetrics: [
         { className: 'game', total: 10, support: 10, correct: 8, accuracy: 0.8, precision: 0.67, recall: 0.8, f1Score: 0.73 },
@@ -77,5 +83,20 @@ describe('dataset quality & deterministic diagnostics', () => {
     assert.equal(report.confusionInsights[0].predictedClass, 'game');
     assert.ok(report.hyperparameterRecommendations.length >= 1);
     assert.ok(report.markdownSummary.includes('Experiment Diagnostic Report'));
+
+    const leakedReport = generateDiagnosticReport({
+      datasetId: 'dataset',
+      quality,
+      model: {
+        ...model,
+        splitStrategy: 'random_80_20',
+        trainAccuracy: 0.99,
+        testAccuracy: 0.99,
+        leakageCount: 12,
+      },
+    });
+    assert.equal(leakedReport.overallStatus, 'attention');
+    assert.ok(leakedReport.headline.toLowerCase().includes('leakage'));
+    assert.ok(leakedReport.hyperparameterRecommendations.some((r) => r.parameter === 'splitStrategy'));
   });
 });

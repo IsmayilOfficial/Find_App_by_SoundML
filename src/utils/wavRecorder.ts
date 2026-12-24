@@ -51,3 +51,42 @@ export async function blobToBase64(blob: Blob): Promise<string> {
     reader.readAsDataURL(blob);
   });
 }
+
+export async function decodeAnyAudioFileToWavBlob(file: File): Promise<Blob> {
+  const arrayBuffer = await file.arrayBuffer();
+  const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+  if (!AudioCtx) {
+    throw new Error('This browser does not support Web Audio decoding. Please upload a .wav file.');
+  }
+
+  const audioCtx = new AudioCtx();
+  try {
+    const audioBuffer = await audioCtx.decodeAudioData(arrayBuffer.slice(0));
+    const numChannels = audioBuffer.numberOfChannels;
+    const length = audioBuffer.length;
+    if (length === 0) {
+      throw new Error('Decoded audio file is empty.');
+    }
+
+    const mono = new Float32Array(length);
+    for (let ch = 0; ch < numChannels; ch++) {
+      const channelData = audioBuffer.getChannelData(ch);
+      for (let i = 0; i < length; i++) {
+        mono[i] += channelData[i];
+      }
+    }
+    if (numChannels > 1) {
+      const inv = 1 / numChannels;
+      for (let i = 0; i < length; i++) {
+        mono[i] *= inv;
+      }
+    }
+
+    return encodeFloat32ToWavBlob(mono, audioBuffer.sampleRate);
+  } catch (err) {
+    const detail = err instanceof Error && err.message ? ` (${err.message})` : '';
+    throw new Error(`Unable to decode "${file.name}" in the browser. Try a WAV, MP3, M4A, OGG, or WebM audio clip.${detail}`);
+  } finally {
+    await audioCtx.close().catch(() => undefined);
+  }
+}

@@ -179,6 +179,36 @@ export function ReportsView({
                   <td className="py-2 pl-3 text-right text-slate-400">--</td>
                 </tr>
                 <tr>
+                  <td className="py-2 pr-3 font-sans text-slate-700 dark:text-slate-300">Split Strategy</td>
+                  <td className="py-2 px-3">
+                    {expA.model.splitStrategy === 'kfold_cv'
+                      ? `${expA.model.cvSummary?.k ?? 5}-fold CV`
+                      : expA.model.splitStrategy === 'random_80_20'
+                        ? 'random 80/20'
+                        : 'dedup 80/20'}
+                  </td>
+                  <td className="py-2 px-3">
+                    {expB.model.splitStrategy === 'kfold_cv'
+                      ? `${expB.model.cvSummary?.k ?? 5}-fold CV`
+                      : expB.model.splitStrategy === 'random_80_20'
+                        ? 'random 80/20'
+                        : 'dedup 80/20'}
+                  </td>
+                  <td className="py-2 pl-3 text-right text-slate-400">--</td>
+                </tr>
+                <tr>
+                  <td className="py-2 pr-3 font-sans text-slate-700 dark:text-slate-300">Leakage / Dedup</td>
+                  <td className={`py-2 px-3 ${expA.model.leakageCount > 0 ? 'text-amber-500 font-semibold' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                    {expA.model.leakageCount} leaked ({expA.model.duplicatesRemoved} dedup)
+                  </td>
+                  <td className={`py-2 px-3 ${expB.model.leakageCount > 0 ? 'text-amber-500 font-semibold' : 'text-emerald-600 dark:text-emerald-400'}`}>
+                    {expB.model.leakageCount} leaked ({expB.model.duplicatesRemoved} dedup)
+                  </td>
+                  <td className="py-2 pl-3 text-right text-slate-500">
+                    {expA.model.leakageCount - expB.model.leakageCount}
+                  </td>
+                </tr>
+                <tr>
                   <td className="py-2 pr-3 font-sans text-slate-700 dark:text-slate-300">Test Accuracy</td>
                   <td className="py-2 px-3">{(expA.model.testAccuracy * 100).toFixed(2)}%</td>
                   <td className="py-2 px-3">{(expB.model.testAccuracy * 100).toFixed(2)}%</td>

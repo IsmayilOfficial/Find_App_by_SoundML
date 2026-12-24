@@ -16,7 +16,7 @@ import type {
   TestFileEntry,
 } from '../types';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
-import { blobToBase64 } from '../utils/wavRecorder';
+import { blobToBase64, decodeAnyAudioFileToWavBlob } from '../utils/wavRecorder';
 import { WaveformZoomChart } from '../components/charts/WaveformZoomChart';
 import { SpectrogramCanvas } from '../components/charts/SpectrogramCanvas';
 import { MfccHeatmapCanvas } from '../components/charts/MfccHeatmapCanvas';
@@ -54,6 +54,7 @@ export function AudioStudioView({
 }: AudioStudioViewProps) {
   const [dragActive, setDragActive] = useState(false);
   const [localError, setLocalError] = useState<string | null>(null);
+  const [decodingAudio, setDecodingAudio] = useState(false);
   const [showNormalized, setShowNormalized] = useState(false);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
@@ -69,8 +70,14 @@ export function AudioStudioView({
 
   const handleFile = async (file: File) => {
     setLocalError(null);
-    if (!file.name.toLowerCase().endsWith('.wav')) {
-      setLocalError(`Unsupported file "${file.name}". Please upload a .wav PCM/Float audio file.`);
+    const lowerName = file.name.toLowerCase();
+    const supportedExts = ['.wav', '.mp3', '.m4a', '.ogg', '.webm', '.flac'];
+    const isSupportedExt = supportedExts.some((ext) => lowerName.endsWith(ext));
+    const isAudioMime = file.type.startsWith('audio/');
+    if (!isSupportedExt && !isAudioMime) {
+      setLocalError(
+        `Unsupported file "${file.name}". Please upload a WAV, MP3, M4A, OGG, WebM, or FLAC audio file.`
+      );
       return;
     }
     if (file.size > 25 * 1024 * 1024) {
@@ -78,11 +85,21 @@ export function AudioStudioView({
       return;
     }
     try {
-      const previewUrl = URL.createObjectURL(file);
-      const b64 = await blobToBase64(file);
-      onPredictWavBase64(file.name, b64, previewUrl, 'upload');
+      let targetBlob: Blob = file;
+      let targetName = file.name;
+      if (!lowerName.endsWith('.wav')) {
+        setDecodingAudio(true);
+        targetBlob = await decodeAnyAudioFileToWavBlob(file);
+        const baseName = file.name.replace(/\.[^.]+$/, '') || 'uploaded_audio';
+        targetName = `${baseName}.wav`;
+      }
+      const previewUrl = URL.createObjectURL(targetBlob);
+      const b64 = await blobToBase64(targetBlob);
+      onPredictWavBase64(targetName, b64, previewUrl, 'upload');
     } catch (err) {
-      setLocalError(err instanceof Error ? err.message : 'Unable to read uploaded WAV file.');
+      setLocalError(err instanceof Error ? err.message : 'Unable to decode uploaded audio file.');
+    } finally {
+      setDecodingAudio(false);
     }
   };
 
@@ -218,7 +235,8 @@ export function AudioStudioView({
             <input
               ref={fileInputRef}
               type="file"
-              accept=".wav,audio/wav"
+              accept=".wav,.mp3,.m4a,.ogg,.webm,.flac,audio/*"
+              data-testid="audio-file-input"
               className="hidden"
               onChange={(e) => {
                 const f = e.target.files?.[0];
@@ -228,10 +246,12 @@ export function AudioStudioView({
             />
             <Upload className="mx-auto h-5 w-5 text-violet-500 mb-2" />
             <div className="text-xs font-medium text-slate-800 dark:text-slate-200">
-              Drop a WAV file here or click to browse
+              {decodingAudio
+                ? 'Decoding audio in browser...'
+                : 'Drop WAV, MP3, M4A, OGG, or WebM audio here'}
             </div>
             <div className="mt-1 text-[11px] text-slate-500 dark:text-slate-400">
-              Resampled to 22,050 Hz mono · 40 MFCC extraction
+              Browser-decoded to PCM WAV · resampled to 22,050 Hz mono · 40 MFCCs
             </div>
           </div>
 
