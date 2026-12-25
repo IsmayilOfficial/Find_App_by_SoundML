@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   BookmarkPlus,
   Cpu,
+  Download,
   Layers,
   Play,
   RotateCcw,
@@ -17,6 +18,7 @@ import type {
   SplitStrategy,
   TrainingJobStatus,
 } from '../types';
+import { getModelExportUrl } from '../services/api';
 import { ConfusionMatrixGrid, TrainingHistorySvgChart } from '../components/charts/TrainingCharts';
 
 interface MlLabViewProps {
@@ -30,6 +32,8 @@ interface MlLabViewProps {
     architectureId: ModelArchitectureId;
     splitStrategy: SplitStrategy;
     cvFolds?: number;
+    classWeighted?: boolean;
+    augmentJitter?: boolean;
     experimentName?: string;
   }) => void;
   onStopTraining: () => void;
@@ -54,6 +58,8 @@ export function MlLabView({
   const [architectureId, setArchitectureId] = useState<ModelArchitectureId>('basic_mlp');
   const [splitStrategy, setSplitStrategy] = useState<SplitStrategy>('deduplicated_80_20');
   const [cvFolds, setCvFolds] = useState<number>(5);
+  const [classWeighted, setClassWeighted] = useState<boolean>(true);
+  const [augmentJitter, setAugmentJitter] = useState<boolean>(true);
   const [experimentName, setExperimentName] = useState<string>('');
   const [snapshotSavedMsg, setSnapshotSavedMsg] = useState<string | null>(null);
 
@@ -243,6 +249,43 @@ export function MlLabView({
               </div>
             </div>
 
+            {/* Regularization & Imbalance Controls */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 rounded-lg border border-slate-200 dark:border-white/[0.08] bg-slate-50 dark:bg-[#0D1017] p-3">
+              <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="class-weighted-toggle"
+                  checked={classWeighted}
+                  disabled={isRunning}
+                  onChange={(e) => setClassWeighted(e.target.checked)}
+                  className="mt-0.5 rounded accent-violet-600"
+                />
+                <span>
+                  <span className="font-medium block">Class-Weighted Loss</span>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                    Inverse-frequency balancing [0.5–4.0x]
+                  </span>
+                </span>
+              </label>
+
+              <label className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  data-testid="augment-jitter-toggle"
+                  checked={augmentJitter}
+                  disabled={isRunning}
+                  onChange={(e) => setAugmentJitter(e.target.checked)}
+                  className="mt-0.5 rounded accent-violet-600"
+                />
+                <span>
+                  <span className="font-medium block">MFCC Jitter Augmentation</span>
+                  <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                    Train-only noise + 3% band dropout
+                  </span>
+                </span>
+              </label>
+            </div>
+
             <div>
               <label
                 htmlFor="exp-name-input"
@@ -275,6 +318,8 @@ export function MlLabView({
                     architectureId,
                     splitStrategy,
                     cvFolds: splitStrategy === 'kfold_cv' ? cvFolds : undefined,
+                    classWeighted,
+                    augmentJitter,
                     experimentName: experimentName.trim() || undefined,
                   })
                 }
@@ -315,6 +360,16 @@ export function MlLabView({
                 <BookmarkPlus className="h-3.5 w-3.5" />
                 <span>Save Snapshot</span>
               </button>
+
+              <a
+                href={getModelExportUrl(overview.datasetId)}
+                download
+                data-testid="lab-export-model-btn"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-white/[0.1] px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06]"
+              >
+                <Download className="h-3.5 w-3.5" />
+                <span>Export Model JSON</span>
+              </a>
             </div>
 
             {snapshotSavedMsg && (
@@ -447,6 +502,11 @@ export function MlLabView({
                     {model.duplicatesRemoved > 0 ? ` (${model.duplicatesRemoved} duplicates removed)` : ''}
                   </span>
                 )}
+                <span className="mx-1.5 opacity-50">·</span>
+                <span className="font-mono text-[11px]">
+                  {model.classWeighted ? 'Class-Weighted' : 'Uniform'} ·{' '}
+                  {model.augmentJitter ? 'MFCC Jitter On' : 'No Jitter'}
+                </span>
               </div>
             </div>
             {model.cvSummary && (

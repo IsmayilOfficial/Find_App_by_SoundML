@@ -68,6 +68,84 @@ export interface DenseLayerWeights {
   b: Float64Array;
 }
 
+export interface ClassCentroidProfile {
+  className: string;
+  sampleCount: number;
+  meanMfcc: number[];
+}
+
+export interface MfccDivergenceBand {
+  bandIndex: number;
+  clipValue: number;
+  predictedCentroid: number;
+  runnerUpCentroid: number | null;
+  zDiffFromPredicted: number;
+}
+
+export interface PredictionExplainability {
+  predictedClass: string;
+  runnerUpClass: string | null;
+  predictedCentroidMfcc: number[];
+  runnerUpCentroidMfcc: number[] | null;
+  centroidDistances: Array<{
+    className: string;
+    cosineSimilarity: number;
+    standardizedDistance: number;
+  }>;
+  topMatchingBands: MfccDivergenceBand[];
+  topDivergingBands: MfccDivergenceBand[];
+}
+
+export interface SerializedModelArtifact {
+  formatVersion: number;
+  exportedAt: string;
+  datasetId: DatasetId;
+  architectureId: ModelArchitectureId;
+  architectureName: string;
+  classes: string[];
+  inputDim: number;
+  hiddenDim: number;
+  learningRate: number;
+  batchSize: number;
+  totalParams: number;
+  trainSamples: number;
+  testSamples: number;
+  epochsTrained: number;
+  bestEpoch: number;
+  trainAccuracy: number;
+  testAccuracy: number;
+  finalTrainLoss: number;
+  finalTestLoss: number;
+  macroPrecision: number;
+  macroRecall: number;
+  macroF1: number;
+  weightedF1: number;
+  durationMs: number;
+  splitStrategy: SplitStrategy;
+  totalInputSamples: number;
+  uniqueSamples: number;
+  duplicatesRemoved: number;
+  leakageCount: number;
+  classWeighted: boolean;
+  augmentJitter: boolean;
+  classWeights: number[];
+  classCentroids: ClassCentroidProfile[];
+  cvSummary: CrossValidationSummary | null;
+  history: EpochMetric[];
+  perClassMetrics: ClassMetric[];
+  confusionMatrix: number[][];
+  architecture: ModelArchitectureLayer[];
+  featureMean: number[];
+  featureStd: number[];
+  layers: Array<{
+    inDim: number;
+    outDim: number;
+    dropout: number;
+    w: number[];
+    b: number[];
+  }>;
+}
+
 export interface TrainedMlpModel {
   datasetId: DatasetId;
   architectureId: ModelArchitectureId;
@@ -99,6 +177,10 @@ export interface TrainedMlpModel {
   uniqueSamples: number;
   duplicatesRemoved: number;
   leakageCount: number;
+  classWeighted: boolean;
+  augmentJitter: boolean;
+  classWeights: number[];
+  classCentroids: ClassCentroidProfile[];
   cvSummary: CrossValidationSummary | null;
   architecture: ModelArchitectureLayer[];
   featureMean: Float64Array;
@@ -111,6 +193,7 @@ export interface PredictionResult {
   confidence: number;
   probabilities: Array<{ className: string; probability: number }>;
   mfcc: number[];
+  explainability?: PredictionExplainability;
 }
 
 export interface TrainingOptions {
@@ -120,6 +203,8 @@ export interface TrainingOptions {
   architectureId?: ModelArchitectureId;
   splitStrategy?: SplitStrategy;
   cvFolds?: number;
+  classWeighted?: boolean;
+  augmentJitter?: boolean;
 }
 
 export interface ArchitectureSpec {
@@ -262,6 +347,11 @@ interface TrainingContext {
   uniqueSamples: number;
   duplicatesRemoved: number;
   leakageCount: number;
+  classWeighted: boolean;
+  augmentJitter: boolean;
+  classWeights: number[];
+  classCentroids: ClassCentroidProfile[];
+  augBuffer: Float64Array;
   startTime: number;
   rng: () => number;
   classes: string[];
@@ -406,6 +496,8 @@ function normalizeTrainingOptions(options: TrainingOptions = {}) {
       ? options.splitStrategy
       : 'deduplicated_80_20';
   const cvFolds = Math.max(2, Math.min(10, Math.round(options.cvFolds ?? 5)));
+  const classWeighted = options.classWeighted ?? true;
+  const augmentJitter = options.augmentJitter ?? true;
   return {
     epochs,
     batchSize,
@@ -413,7 +505,62 @@ function normalizeTrainingOptions(options: TrainingOptions = {}) {
     spec: MODEL_ARCHITECTURES[archId],
     splitStrategy,
     cvFolds,
+    classWeighted,
+    augmentJitter,
   };
+}
+
+export function computeClassCentroids(
+  classes: string[],
+  samples: MlpSample[],
+  inputDim = 40
+): ClassCentroidProfile[] {
+  const sums = new Map<string, { counts: number; vec: Float64Array }>();
+  for (const cls of classes) {
+    sums.set(cls, { counts: 0, vec: new Float64Array(inputDim) });
+  }
+  for (const s of samples) {
+    const entry = sums.get(s.className);
+    if (!entry) continue;
+    entry.counts++;
+    for (let d = 0; d < inputDim; d++) {
+      entry.vec[d] += s.features[d] ?? 0;
+    }
+  }
+  return classes.map((cls) => {
+    const entry = sums.get(cls)!;
+    const meanMfcc: number[] = [];
+    for (let d = 0; d < inputDim; d++) {
+      meanMfcc.push(
+        entry.counts > 0 ? Number((entry.vec[d] / entry.counts).toFixed(4)) || 0 : 0
+      );
+    }
+    return {
+      className: cls,
+      sampleCount: entry.counts,
+      meanMfcc,
+    };
+  });
+}
+
+function computeBalancedClassWeights(
+  numClasses: number,
+  yTrain: number[],
+  enabled: boolean
+): number[] {
+  if (!enabled) {
+    return Array.from({ length: numClasses }, () => 1);
+  }
+  const counts = new Array<number>(numClasses).fill(0);
+  for (const y of yTrain) {
+    if (y >= 0 && y < numClasses) counts[y]++;
+  }
+  const total = Math.max(1, yTrain.length);
+  return counts.map((count) => {
+    if (count === 0) return 1;
+    const raw = total / (numClasses * count);
+    return Number(Math.max(0.5, Math.min(4.0, raw)).toFixed(4));
+  });
 }
 
 function initTrainingContextFromSplit(params: {
@@ -430,6 +577,9 @@ function initTrainingContextFromSplit(params: {
   uniqueSamples: number;
   duplicatesRemoved: number;
   leakageCount: number;
+  classWeighted: boolean;
+  augmentJitter: boolean;
+  centroidSourceSamples?: MlpSample[];
   seed: number;
   startTime: number;
 }): TrainingContext {
@@ -447,6 +597,9 @@ function initTrainingContextFromSplit(params: {
     uniqueSamples,
     duplicatesRemoved,
     leakageCount,
+    classWeighted,
+    augmentJitter,
+    centroidSourceSamples,
     seed,
     startTime,
   } = params;
@@ -491,6 +644,13 @@ function initTrainingContextFromSplit(params: {
   const yTrain = trainSamples.map((s) => classToIdx.get(s.className)!);
   const xTest = valSamples.map((s) => encodeFeatures(s.features));
   const yTest = valSamples.map((s) => classToIdx.get(s.className)!);
+
+  const classWeights = computeBalancedClassWeights(numClasses, yTrain, classWeighted);
+  const classCentroids = computeClassCentroids(
+    classes,
+    centroidSourceSamples ?? trainSamples,
+    inputDim
+  );
 
   const layerDims = [inputDim, ...spec.hiddenDims, numClasses];
   const layers: DenseLayerWeights[] = [];
@@ -540,6 +700,11 @@ function initTrainingContextFromSplit(params: {
     uniqueSamples,
     duplicatesRemoved,
     leakageCount,
+    classWeighted,
+    augmentJitter,
+    classWeights,
+    classCentroids,
+    augBuffer: new Float64Array(inputDim),
     startTime,
     rng,
     classes,
@@ -574,7 +739,8 @@ function initTrainingContext(
     throw new Error('At least 4 valid audio samples are required to train the classifier');
   }
   const startTime = Date.now();
-  const { epochs, batchSize, learningRate, spec, splitStrategy } = normalizeTrainingOptions(options);
+  const { epochs, batchSize, learningRate, spec, splitStrategy, classWeighted, augmentJitter } =
+    normalizeTrainingOptions(options);
   const splitRng = createSeededRng(42);
   const { unique, duplicatesRemoved } = deduplicateSamples(samples);
   const classes = Array.from(new Set(samples.map((s) => s.className))).sort((a, b) =>
@@ -622,6 +788,9 @@ function initTrainingContext(
     uniqueSamples: unique.length,
     duplicatesRemoved: effectiveDuplicatesRemoved,
     leakageCount,
+    classWeighted,
+    augmentJitter,
+    centroidSourceSamples: trainSamples,
     seed: 42,
     startTime,
   });
@@ -721,8 +890,18 @@ function runSingleEpoch(ctx: TrainingContext, epoch: number): EpochMetric {
 
     for (let bi = bStart; bi < bEnd; bi++) {
       const sIdx = trainOrder[bi];
-      const x = xTrain[sIdx];
+      const baseX = xTrain[sIdx];
+      let x = baseX;
+      if (ctx.augmentJitter) {
+        const buf = ctx.augBuffer;
+        for (let d = 0; d < buf.length; d++) {
+          const jitter = (rng() + rng() + rng() - 1.5) * 0.08;
+          buf[d] = rng() < 0.03 ? 0 : baseX[d] + jitter;
+        }
+        x = buf;
+      }
       const target = yTrain[sIdx];
+      const sampleWeight = ctx.classWeights[target] ?? 1;
 
       // Forward pass with ReLU + Inverted Dropout on hidden layers
       let prevInput = x;
@@ -754,7 +933,7 @@ function runSingleEpoch(ctx: TrainingContext, epoch: number): EpochMetric {
       }
 
       const probs = softmax(activations[numLayers - 1], numClasses);
-      epochLoss += -Math.log(Math.max(1e-12, probs[target]));
+      epochLoss += -Math.log(Math.max(1e-12, probs[target])) * sampleWeight;
 
       let pred = 0;
       for (let k = 1; k < numClasses; k++) {
@@ -762,10 +941,10 @@ function runSingleEpoch(ctx: TrainingContext, epoch: number): EpochMetric {
       }
       if (pred === target) epochCorrect++;
 
-      // Output gradient
+      // Class-weighted cross-entropy output gradient
       const outDelta = deltas[numLayers - 1];
       for (let k = 0; k < numClasses; k++) {
-        outDelta[k] = probs[k] - (k === target ? 1 : 0);
+        outDelta[k] = (probs[k] - (k === target ? 1 : 0)) * sampleWeight;
       }
 
       // Backprop through all layers
@@ -880,6 +1059,10 @@ function finalizeModel(
     uniqueSamples,
     duplicatesRemoved,
     leakageCount,
+    classWeighted,
+    augmentJitter,
+    classWeights,
+    classCentroids,
     featureMean,
     featureStd,
     xTrain,
@@ -976,6 +1159,10 @@ function finalizeModel(
     uniqueSamples,
     duplicatesRemoved,
     leakageCount,
+    classWeighted,
+    augmentJitter,
+    classWeights,
+    classCentroids,
     cvSummary: cvOverride ? cvOverride.cvSummary : null,
     history,
     perClassMetrics,
@@ -1082,6 +1269,9 @@ export function trainMlpClassifier(
         uniqueSamples: unique.length,
         duplicatesRemoved,
         leakageCount: countOverlapLeakage(trainSamples, valSamples),
+        classWeighted: opts.classWeighted,
+        augmentJitter: opts.augmentJitter,
+        centroidSourceSamples: unique,
         seed: 42 + fIdx * 101,
         startTime,
       });
@@ -1178,6 +1368,9 @@ export async function trainMlpClassifierAsync(
         uniqueSamples: unique.length,
         duplicatesRemoved,
         leakageCount: countOverlapLeakage(trainSamples, valSamples),
+        classWeighted: opts.classWeighted,
+        augmentJitter: opts.augmentJitter,
+        centroidSourceSamples: unique,
         seed: 42 + fIdx * 101,
         startTime,
       });
@@ -1251,6 +1444,219 @@ export async function trainMlpClassifierAsync(
   return { model: finalizeModel(ctx), stoppedEarly };
 }
 
+export function serializeTrainedModelArtifact(model: TrainedMlpModel): SerializedModelArtifact {
+  return {
+    formatVersion: 1,
+    exportedAt: new Date().toISOString(),
+    datasetId: model.datasetId,
+    architectureId: model.architectureId,
+    architectureName: model.architectureName,
+    classes: [...model.classes],
+    inputDim: model.inputDim,
+    hiddenDim: model.hiddenDim,
+    learningRate: model.learningRate,
+    batchSize: model.batchSize,
+    totalParams: model.totalParams,
+    trainSamples: model.trainSamples,
+    testSamples: model.testSamples,
+    epochsTrained: model.epochsTrained,
+    bestEpoch: model.bestEpoch,
+    trainAccuracy: model.trainAccuracy,
+    testAccuracy: model.testAccuracy,
+    finalTrainLoss: model.finalTrainLoss,
+    finalTestLoss: model.finalTestLoss,
+    macroPrecision: model.macroPrecision,
+    macroRecall: model.macroRecall,
+    macroF1: model.macroF1,
+    weightedF1: model.weightedF1,
+    durationMs: model.durationMs,
+    splitStrategy: model.splitStrategy,
+    totalInputSamples: model.totalInputSamples,
+    uniqueSamples: model.uniqueSamples,
+    duplicatesRemoved: model.duplicatesRemoved,
+    leakageCount: model.leakageCount,
+    classWeighted: model.classWeighted,
+    augmentJitter: model.augmentJitter,
+    classWeights: [...model.classWeights],
+    classCentroids: model.classCentroids.map((c) => ({
+      className: c.className,
+      sampleCount: c.sampleCount,
+      meanMfcc: [...c.meanMfcc],
+    })),
+    cvSummary: model.cvSummary,
+    history: model.history,
+    perClassMetrics: model.perClassMetrics,
+    confusionMatrix: model.confusionMatrix,
+    architecture: model.architecture,
+    featureMean: Array.from(model.featureMean),
+    featureStd: Array.from(model.featureStd),
+    layers: model.layers.map((l) => ({
+      inDim: l.inDim,
+      outDim: l.outDim,
+      dropout: l.dropout,
+      w: Array.from(l.w),
+      b: Array.from(l.b),
+    })),
+  };
+}
+
+export function hydrateTrainedModelArtifact(raw: unknown): TrainedMlpModel | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Partial<SerializedModelArtifact>;
+  if (
+    !obj.datasetId ||
+    !Array.isArray(obj.classes) ||
+    !Array.isArray(obj.featureMean) ||
+    !Array.isArray(obj.featureStd) ||
+    !Array.isArray(obj.layers) ||
+    obj.layers.length === 0
+  ) {
+    return null;
+  }
+  const inputDim = typeof obj.inputDim === 'number' ? obj.inputDim : 40;
+  if (obj.featureMean.length !== inputDim || obj.featureStd.length !== inputDim) {
+    return null;
+  }
+  const layers: DenseLayerWeights[] = [];
+  for (const l of obj.layers) {
+    if (
+      !l ||
+      typeof l.inDim !== 'number' ||
+      typeof l.outDim !== 'number' ||
+      !Array.isArray(l.w) ||
+      !Array.isArray(l.b) ||
+      l.w.length !== l.inDim * l.outDim ||
+      l.b.length !== l.outDim
+    ) {
+      return null;
+    }
+    layers.push({
+      inDim: l.inDim,
+      outDim: l.outDim,
+      dropout: typeof l.dropout === 'number' ? l.dropout : 0,
+      w: Float64Array.from(l.w),
+      b: Float64Array.from(l.b),
+    });
+  }
+
+  return {
+    datasetId: obj.datasetId,
+    architectureId: obj.architectureId ?? 'basic_mlp',
+    architectureName: obj.architectureName ?? 'Sequential MLP (Default)',
+    classes: obj.classes,
+    inputDim,
+    hiddenDim: obj.hiddenDim ?? 256,
+    learningRate: obj.learningRate ?? 0.0025,
+    batchSize: obj.batchSize ?? 32,
+    totalParams: obj.totalParams ?? 0,
+    trainSamples: obj.trainSamples ?? 0,
+    testSamples: obj.testSamples ?? 0,
+    epochsTrained: obj.epochsTrained ?? 0,
+    bestEpoch: obj.bestEpoch ?? 1,
+    trainAccuracy: obj.trainAccuracy ?? 0,
+    testAccuracy: obj.testAccuracy ?? 0,
+    finalTrainLoss: obj.finalTrainLoss ?? 0,
+    finalTestLoss: obj.finalTestLoss ?? 0,
+    macroPrecision: obj.macroPrecision ?? 0,
+    macroRecall: obj.macroRecall ?? 0,
+    macroF1: obj.macroF1 ?? 0,
+    weightedF1: obj.weightedF1 ?? 0,
+    durationMs: obj.durationMs ?? 0,
+    splitStrategy: obj.splitStrategy ?? 'deduplicated_80_20',
+    totalInputSamples: obj.totalInputSamples ?? 0,
+    uniqueSamples: obj.uniqueSamples ?? 0,
+    duplicatesRemoved: obj.duplicatesRemoved ?? 0,
+    leakageCount: obj.leakageCount ?? 0,
+    classWeighted: obj.classWeighted ?? true,
+    augmentJitter: obj.augmentJitter ?? true,
+    classWeights: Array.isArray(obj.classWeights) ? obj.classWeights : [],
+    classCentroids: Array.isArray(obj.classCentroids) ? obj.classCentroids : [],
+    cvSummary: obj.cvSummary ?? null,
+    history: Array.isArray(obj.history) ? obj.history : [],
+    perClassMetrics: Array.isArray(obj.perClassMetrics) ? obj.perClassMetrics : [],
+    confusionMatrix: Array.isArray(obj.confusionMatrix) ? obj.confusionMatrix : [],
+    architecture: Array.isArray(obj.architecture) ? obj.architecture : [],
+    featureMean: Float64Array.from(obj.featureMean),
+    featureStd: Float64Array.from(obj.featureStd),
+    layers,
+  };
+}
+
+function buildPredictionExplainability(
+  model: TrainedMlpModel,
+  mfcc: number[],
+  sortedProbs: Array<{ className: string; probability: number }>
+): PredictionExplainability | undefined {
+  if (!model.classCentroids || model.classCentroids.length === 0) return undefined;
+  const predictedClass = sortedProbs[0]?.className ?? model.classes[0];
+  const runnerUpClass = sortedProbs[1]?.className ?? null;
+  const { inputDim, featureMean, featureStd } = model;
+
+  const clipZ = new Float64Array(inputDim);
+  let clipNormSq = 0;
+  for (let d = 0; d < inputDim; d++) {
+    const z = ((mfcc[d] ?? 0) - featureMean[d]) / (featureStd[d] || 1);
+    clipZ[d] = z;
+    clipNormSq += z * z;
+  }
+  const clipNorm = Math.sqrt(clipNormSq) || 1;
+
+  const centroidDistances = model.classCentroids
+    .map((centroid) => {
+      let dot = 0;
+      let centNormSq = 0;
+      let l2Sq = 0;
+      for (let d = 0; d < inputDim; d++) {
+        const cz = ((centroid.meanMfcc[d] ?? 0) - featureMean[d]) / (featureStd[d] || 1);
+        dot += clipZ[d] * cz;
+        centNormSq += cz * cz;
+        const diff = clipZ[d] - cz;
+        l2Sq += diff * diff;
+      }
+      const denom = clipNorm * (Math.sqrt(centNormSq) || 1);
+      return {
+        className: centroid.className,
+        cosineSimilarity: Number((dot / denom).toFixed(4)),
+        standardizedDistance: Number(Math.sqrt(l2Sq).toFixed(3)),
+      };
+    })
+    .sort((a, b) => a.standardizedDistance - b.standardizedDistance);
+
+  const predictedCentroid =
+    model.classCentroids.find((c) => c.className === predictedClass) ?? model.classCentroids[0];
+  const runnerUpCentroid = runnerUpClass
+    ? model.classCentroids.find((c) => c.className === runnerUpClass) ?? null
+    : null;
+
+  const bands: MfccDivergenceBand[] = [];
+  for (let d = 0; d < inputDim; d++) {
+    const zClip = clipZ[d];
+    const zPred = ((predictedCentroid.meanMfcc[d] ?? 0) - featureMean[d]) / (featureStd[d] || 1);
+    bands.push({
+      bandIndex: d,
+      clipValue: Number((mfcc[d] ?? 0).toFixed(3)) || 0,
+      predictedCentroid: Number((predictedCentroid.meanMfcc[d] ?? 0).toFixed(3)) || 0,
+      runnerUpCentroid: runnerUpCentroid
+        ? Number((runnerUpCentroid.meanMfcc[d] ?? 0).toFixed(3)) || 0
+        : null,
+      zDiffFromPredicted: Number(Math.abs(zClip - zPred).toFixed(3)) || 0,
+    });
+  }
+
+  const byClosest = [...bands].sort((a, b) => a.zDiffFromPredicted - b.zDiffFromPredicted);
+  const byDiverging = [...bands].sort((a, b) => b.zDiffFromPredicted - a.zDiffFromPredicted);
+
+  return {
+    predictedClass,
+    runnerUpClass,
+    predictedCentroidMfcc: predictedCentroid.meanMfcc,
+    runnerUpCentroidMfcc: runnerUpCentroid ? runnerUpCentroid.meanMfcc : null,
+    centroidDistances,
+    topMatchingBands: byClosest.slice(0, 6),
+    topDivergingBands: byDiverging.slice(0, 6),
+  };
+}
+
 export function predictWithMlp(model: TrainedMlpModel, mfcc: number[]): PredictionResult {
   const { inputDim, classes, featureMean, featureStd, layers } = model;
   const x = new Float64Array(inputDim);
@@ -1269,11 +1675,13 @@ export function predictWithMlp(model: TrainedMlpModel, mfcc: number[]): Predicti
     className,
     probability: Number(probs[idx].toFixed(6)),
   }));
+  const sortedProbs = [...probabilities].sort((a, b) => b.probability - a.probability);
 
   return {
     predictedClass: classes[bestIdx],
     confidence: Number(probs[bestIdx].toFixed(6)),
-    probabilities: [...probabilities].sort((a, b) => b.probability - a.probability),
+    probabilities: sortedProbs,
     mfcc,
+    explainability: buildPredictionExplainability(model, mfcc, sortedProbs),
   };
 }

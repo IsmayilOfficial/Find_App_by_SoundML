@@ -11,6 +11,7 @@ import type {
   ExperimentRecord,
   PredictionHistoryEntry,
 } from '../types';
+import { getModelExportUrl } from '../services/api';
 import { downloadBlobFile, downloadTextFile } from '../utils/exportData';
 import { generateExperimentPdfBlob } from '../utils/pdfExport';
 
@@ -98,6 +99,16 @@ export function ReportsView({
             <FileText className="h-3.5 w-3.5" />
             <span>Export PDF Report</span>
           </button>
+
+          <a
+            href={getModelExportUrl(overview.datasetId)}
+            download
+            data-testid="reports-export-model-btn"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-white/[0.1] px-3 py-2 text-xs font-medium text-blue-600 dark:text-blue-400 hover:bg-blue-500/10"
+          >
+            <Download className="h-3.5 w-3.5" />
+            <span>Export Model JSON</span>
+          </a>
 
           <a
             href={`/api/datasets/${overview.datasetId}/export?format=csv`}

@@ -42,6 +42,138 @@ export function MfccMeanBarChart({ mfcc }: { mfcc: number[] }) {
   );
 }
 
+export function MfccCentroidOverlayChart({
+  clipMfcc,
+  predictedCentroid,
+  runnerUpCentroid,
+  predictedClass,
+  runnerUpClass,
+  excludeDc = true,
+}: {
+  clipMfcc: number[];
+  predictedCentroid: number[];
+  runnerUpCentroid: number[] | null;
+  predictedClass: string;
+  runnerUpClass: string | null;
+  excludeDc?: boolean;
+}) {
+  const startIdx = excludeDc && clipMfcc.length > 1 ? 1 : 0;
+  const indices = Array.from({ length: Math.max(0, clipMfcc.length - startIdx) }, (_, i) => i + startIdx);
+  if (indices.length === 0) return null;
+
+  const width = 560;
+  const height = 190;
+  const padL = 38;
+  const padR = 14;
+  const padT = 14;
+  const padB = 24;
+  const innerW = width - padL - padR;
+  const innerH = height - padT - padB;
+
+  const allVals: number[] = [];
+  for (const i of indices) {
+    allVals.push(clipMfcc[i] ?? 0, predictedCentroid[i] ?? 0);
+    if (runnerUpCentroid) allVals.push(runnerUpCentroid[i] ?? 0);
+  }
+  const minVal = Math.min(0, ...allVals);
+  const maxVal = Math.max(1, ...allVals);
+  const span = Math.max(1e-6, maxVal - minVal);
+
+  const getX = (pos: number) => padL + (pos / Math.max(1, indices.length - 1)) * innerW;
+  const getY = (val: number) => padT + (1 - (val - minVal) / span) * innerH;
+  const zeroY = getY(0);
+
+  const buildPoints = (arr: number[]) =>
+    indices.map((bandIdx, pos) => `${getX(pos).toFixed(1)},${getY(arr[bandIdx] ?? 0).toFixed(1)}`).join(' ');
+
+  return (
+    <svg viewBox={`0 0 ${width} ${height}`} className="h-48 w-full">
+      <line
+        x1={padL}
+        y1={zeroY}
+        x2={width - padR}
+        y2={zeroY}
+        stroke="currentColor"
+        className="text-slate-300 dark:text-white/[0.12]"
+        strokeWidth="1"
+      />
+      <text
+        x={padL - 5}
+        y={padT + 8}
+        textAnchor="end"
+        className="fill-slate-400 dark:fill-slate-500 font-mono text-[9px]"
+      >
+        {maxVal.toFixed(0)}
+      </text>
+      <text
+        x={padL - 5}
+        y={padT + innerH}
+        textAnchor="end"
+        className="fill-slate-400 dark:fill-slate-500 font-mono text-[9px]"
+      >
+        {minVal.toFixed(0)}
+      </text>
+
+      {runnerUpCentroid && (
+        <polyline
+          fill="none"
+          stroke="#F59E0B"
+          strokeWidth="1.6"
+          strokeDasharray="4 3"
+          strokeOpacity="0.85"
+          points={buildPoints(runnerUpCentroid)}
+        />
+      )}
+
+      <polyline
+        fill="none"
+        stroke="#8B5CF6"
+        strokeWidth="2.1"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        points={buildPoints(predictedCentroid)}
+      />
+
+      <polyline
+        fill="none"
+        stroke="#3B82F6"
+        strokeWidth="2.2"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        points={buildPoints(clipMfcc)}
+      />
+
+      {indices.map((bandIdx, pos) => {
+        const cx = getX(pos);
+        const cy = getY(clipMfcc[bandIdx] ?? 0);
+        const pVal = predictedCentroid[bandIdx] ?? 0;
+        const rVal = runnerUpCentroid ? runnerUpCentroid[bandIdx] ?? 0 : null;
+        return (
+          <circle key={bandIdx} cx={cx} cy={cy} r={2.6} fill="#3B82F6">
+            <title>
+              {`MFCC[${bandIdx}] · Clip: ${(clipMfcc[bandIdx] ?? 0).toFixed(2)} | ${predictedClass}: ${pVal.toFixed(2)}${
+                rVal !== null && runnerUpClass ? ` | ${runnerUpClass}: ${rVal.toFixed(2)}` : ''
+              }`}
+            </title>
+          </circle>
+        );
+      })}
+
+      <text x={padL} y={height - 6} className="fill-slate-400 dark:fill-slate-500 font-mono text-[9px]">
+        MFCC[{startIdx}]
+      </text>
+      <text
+        x={width - padR}
+        y={height - 6}
+        textAnchor="end"
+        className="fill-slate-400 dark:fill-slate-500 font-mono text-[9px]"
+      >
+        MFCC[{clipMfcc.length - 1}]
+      </text>
+    </svg>
+  );
+}
+
 export function TrainingHistorySvgChart({
   history,
   mode,

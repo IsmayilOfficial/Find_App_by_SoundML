@@ -1,5 +1,7 @@
 import type {
   ActivityEvent,
+  BatchPredictionItemInput,
+  BatchPredictionResponse,
   DatasetId,
   DatasetOverview,
   DiagnosticReport,
@@ -69,6 +71,21 @@ export function predictFromWavBase64(
   });
 }
 
+export function predictBatchRequest(
+  datasetId: DatasetId,
+  items: BatchPredictionItemInput[]
+): Promise<BatchPredictionResponse> {
+  return requestJson('/api/predict/batch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ datasetId, items }),
+  });
+}
+
+export function getModelExportUrl(datasetId: DatasetId): string {
+  return `/api/models/${encodeURIComponent(datasetId)}/export`;
+}
+
 export function startAsyncTrainingJob(params: {
   datasetId: DatasetId;
   epochs: number;
@@ -77,6 +94,8 @@ export function startAsyncTrainingJob(params: {
   architectureId: ModelArchitectureId;
   splitStrategy: SplitStrategy;
   cvFolds?: number;
+  classWeighted?: boolean;
+  augmentJitter?: boolean;
   experimentName?: string;
 }): Promise<TrainingJobStatus> {
   return requestJson('/api/train/start', {

@@ -9,7 +9,9 @@ import {
 } from './audio.ts';
 import {
   MODEL_ARCHITECTURES,
+  hydrateTrainedModelArtifact,
   predictWithMlp,
+  serializeTrainedModelArtifact,
   trainMlpClassifier,
   trainMlpClassifierAsync,
   type DatasetId,
@@ -95,6 +97,8 @@ export interface TrainingJobStatus {
   architectureId: ModelArchitectureId;
   splitStrategy: SplitStrategy;
   cvFolds: number;
+  classWeighted: boolean;
+  augmentJitter: boolean;
   currentFold: number;
   totalFolds: number;
   currentStep: number;
@@ -111,10 +115,46 @@ export interface TrainingJobStatus {
   error: string | null;
 }
 
+export interface BatchPredictionItemInput {
+  filePath?: string;
+  fileName?: string;
+  wavBase64?: string;
+  source?: 'dataset' | 'upload';
+}
+
+export interface BatchPredictionItemResult {
+  fileName: string;
+  relativePath: string;
+  source: 'dataset' | 'upload';
+  ok: boolean;
+  error?: string;
+  durationSeconds?: number;
+  rmsEnergy?: number;
+  predictedClass?: string;
+  confidence?: number;
+  runnerUpClass?: string | null;
+  runnerUpProbability?: number | null;
+  margin?: number;
+  probabilities?: Array<{ className: string; probability: number }>;
+  closestCentroidClass?: string | null;
+  closestCentroidCosine?: number | null;
+}
+
+export interface BatchPredictionResponse {
+  datasetId: DatasetId;
+  totalItems: number;
+  succeeded: number;
+  failed: number;
+  avgConfidence: number;
+  classCounts: Array<{ className: string; count: number }>;
+  results: BatchPredictionItemResult[];
+}
+
 const ROOT_DIR = process.cwd();
 const DATASET_DIR = path.join(ROOT_DIR, 'dataset');
 const AUDIO_DIR = path.join(DATASET_DIR, 'audio');
 const STATE_DIR = path.join(ROOT_DIR, 'data');
+const MODELS_DIR = path.join(STATE_DIR, 'models');
 const STATE_FILE = path.join(STATE_DIR, 'studio_state.json');
 
 interface PersistedStudioState {
@@ -156,6 +196,9 @@ function loadPersistedState(): void {
           if (typeof m.uniqueSamples !== 'number') m.uniqueSamples = m.totalInputSamples;
           if (typeof m.duplicatesRemoved !== 'number') m.duplicatesRemoved = 0;
           if (typeof m.leakageCount !== 'number') m.leakageCount = 0;
+          if (typeof m.classWeighted !== 'boolean') m.classWeighted = false;
+          if (typeof m.augmentJitter !== 'boolean') m.augmentJitter = false;
+          if (!Array.isArray(m.classWeights)) m.classWeights = [];
           if (m.cvSummary === undefined) m.cvSummary = null;
           experimentsStore.push(exp);
         }
@@ -186,6 +229,35 @@ function persistState(): void {
     fs.renameSync(tmpPath, STATE_FILE);
   } catch {
     // Avoid failing interactive requests if disk write encounters a transient issue
+  }
+}
+
+function getPersistedModelPath(datasetId: DatasetId): string {
+  return path.join(MODELS_DIR, `${datasetId}.json`);
+}
+
+function loadPersistedModel(datasetId: DatasetId): TrainedMlpModel | null {
+  try {
+    const filePath = getPersistedModelPath(datasetId);
+    if (!fs.existsSync(filePath)) return null;
+    const raw = fs.readFileSync(filePath, 'utf-8');
+    const parsed = JSON.parse(raw) as unknown;
+    return hydrateTrainedModelArtifact(parsed);
+  } catch {
+    return null;
+  }
+}
+
+function savePersistedModel(model: TrainedMlpModel): void {
+  try {
+    fs.mkdirSync(MODELS_DIR, { recursive: true });
+    const artifact = serializeTrainedModelArtifact(model);
+    const targetPath = getPersistedModelPath(model.datasetId);
+    const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(artifact, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, targetPath);
+  } catch {
+    // Non-fatal if model snapshot write fails
   }
 }
 
@@ -417,6 +489,9 @@ export function serializeModel(model: TrainedMlpModel): SerializedModelSummary {
     uniqueSamples: model.uniqueSamples,
     duplicatesRemoved: model.duplicatesRemoved,
     leakageCount: model.leakageCount,
+    classWeighted: model.classWeighted,
+    augmentJitter: model.augmentJitter,
+    classWeights: model.classWeights,
     cvSummary: model.cvSummary,
     history: model.history,
     perClassMetrics: model.perClassMetrics,
@@ -462,6 +537,8 @@ function getDefaultTrainingOptions(datasetId: DatasetId) {
     architectureId: 'basic_mlp' as ModelArchitectureId,
     splitStrategy: 'deduplicated_80_20' as SplitStrategy,
     cvFolds: 5,
+    classWeighted: true,
+    augmentJitter: true,
   };
 }
 
@@ -469,9 +546,16 @@ export function getOrTrainModel(datasetId: DatasetId): TrainedMlpModel {
   const existing = modelCache.get(datasetId);
   if (existing) return existing;
 
+  const persisted = loadPersistedModel(datasetId);
+  if (persisted) {
+    modelCache.set(datasetId, persisted);
+    return persisted;
+  }
+
   const samples = buildMlpSamples(datasetId);
   const trained = trainMlpClassifier(datasetId, samples, getDefaultTrainingOptions(datasetId));
   modelCache.set(datasetId, trained);
+  savePersistedModel(trained);
 
   const summary = serializeModel(trained);
   const hasSavedBaseline = experimentsStore.some((e) => e.datasetId === datasetId);
@@ -500,12 +584,15 @@ export function retrainModel(
     architectureId?: ModelArchitectureId;
     splitStrategy?: SplitStrategy;
     cvFolds?: number;
+    classWeighted?: boolean;
+    augmentJitter?: boolean;
     experimentName?: string;
   }
 ): { model: SerializedModelSummary; experiment: ExperimentRecord } {
   const samples = buildMlpSamples(datasetId);
   const trained = trainMlpClassifier(datasetId, samples, options);
   modelCache.set(datasetId, trained);
+  savePersistedModel(trained);
   const summary = serializeModel(trained);
   const experiment = saveExperimentInternal(summary, false, options.experimentName);
   const splitLabel =
@@ -529,6 +616,7 @@ export function resetModelToBaseline(datasetId: DatasetId): {
   const samples = buildMlpSamples(datasetId);
   const trained = trainMlpClassifier(datasetId, samples, defaults);
   modelCache.set(datasetId, trained);
+  savePersistedModel(trained);
   const summary = serializeModel(trained);
   const experiment = saveExperimentInternal(
     summary,
@@ -553,6 +641,8 @@ export function startAsyncTraining(
     architectureId?: ModelArchitectureId;
     splitStrategy?: SplitStrategy;
     cvFolds?: number;
+    classWeighted?: boolean;
+    augmentJitter?: boolean;
     experimentName?: string;
   }
 ): TrainingJobStatus {
@@ -567,6 +657,8 @@ export function startAsyncTraining(
       ? options.splitStrategy
       : 'deduplicated_80_20';
   const cvFolds = Math.max(2, Math.min(10, Math.round(options.cvFolds ?? 5)));
+  const classWeighted = typeof options.classWeighted === 'boolean' ? options.classWeighted : true;
+  const augmentJitter = typeof options.augmentJitter === 'boolean' ? options.augmentJitter : true;
   const totalFolds = splitStrategy === 'kfold_cv' ? cvFolds : 1;
   const totalEpochs = Math.max(5, Math.min(350, options.epochs ?? 120));
   const totalSteps = totalFolds * totalEpochs;
@@ -578,6 +670,8 @@ export function startAsyncTraining(
     architectureId: archId,
     splitStrategy,
     cvFolds,
+    classWeighted,
+    augmentJitter,
     currentFold: 1,
     totalFolds,
     currentStep: 0,
@@ -607,7 +701,7 @@ export function startAsyncTraining(
     'training',
     datasetId,
     `Training started (${MODEL_ARCHITECTURES[archId].name})`,
-    `${strategyDesc} · ${totalEpochs} epochs · batch ${options.batchSize ?? 32} · lr ${options.learningRate ?? 0.0025}`
+    `${strategyDesc} · ${totalEpochs} epochs · batch ${options.batchSize ?? 32} · lr ${options.learningRate ?? 0.0025} · ${classWeighted ? 'weighted' : 'uniform'}${augmentJitter ? ' + jitter' : ''}`
   );
 
   // Start async loop outside request cycle
@@ -617,7 +711,15 @@ export function startAsyncTraining(
       const { model: trained, stoppedEarly } = await trainMlpClassifierAsync(
         datasetId,
         samples,
-        { ...options, epochs: totalEpochs, architectureId: archId, splitStrategy, cvFolds },
+        {
+          ...options,
+          epochs: totalEpochs,
+          architectureId: archId,
+          splitStrategy,
+          cvFolds,
+          classWeighted,
+          augmentJitter,
+        },
         {
           onEpoch: (metric, _totalEpochs, meta) => {
             if (meta) {
@@ -641,6 +743,7 @@ export function startAsyncTraining(
 
       if (trained.epochsTrained > 0) {
         modelCache.set(datasetId, trained);
+        savePersistedModel(trained);
         const summary = serializeModel(trained);
         const exp = saveExperimentInternal(summary, stoppedEarly, options.experimentName);
         job.model = summary;
@@ -678,6 +781,8 @@ function serializeJob(job: InternalJob): TrainingJobStatus {
     architectureId: job.architectureId,
     splitStrategy: job.splitStrategy,
     cvFolds: job.cvFolds,
+    classWeighted: job.classWeighted,
+    augmentJitter: job.augmentJitter,
     currentFold: job.currentFold,
     totalFolds: job.totalFolds,
     currentStep: job.currentStep,
@@ -854,6 +959,127 @@ export function predictFromWavBuffer(
   const sample = buildInspectedSample(fileName, source, decoded);
   const historyEntry = pushPredictionHistory(datasetId, sample, prediction, source);
   return { sample, prediction, historyEntry };
+}
+
+export function predictBatchAudio(
+  datasetId: DatasetId,
+  items: BatchPredictionItemInput[]
+): BatchPredictionResponse {
+  if (!Array.isArray(items) || items.length === 0) {
+    throw new Error('Provide at least one audio item for batch evaluation');
+  }
+
+  const model = getOrTrainModel(datasetId);
+  const capped = items.slice(0, 50);
+  const results: BatchPredictionItemResult[] = [];
+  const classCountMap = new Map<string, number>();
+  let confSum = 0;
+  let succeeded = 0;
+  let failed = 0;
+
+  for (const item of capped) {
+    const filePath = typeof item.filePath === 'string' ? item.filePath : '';
+    const wavBase64 = typeof item.wavBase64 === 'string' ? item.wavBase64 : '';
+    const fallbackName = filePath ? path.basename(filePath) : 'uploaded.wav';
+    const fileName = typeof item.fileName === 'string' && item.fileName.trim() ? item.fileName.trim() : fallbackName;
+    const source: 'dataset' | 'upload' = item.source === 'upload' || wavBase64 ? 'upload' : 'dataset';
+
+    try {
+      let decoded: DecodedAudio;
+      let relPath = filePath || fileName;
+      if (wavBase64) {
+        const stripped = wavBase64.includes(',') ? wavBase64.split(',')[1] : wavBase64;
+        const buffer = Buffer.from(stripped, 'base64');
+        if (buffer.length === 0) {
+          throw new Error('Empty WAV payload');
+        }
+        decoded = decodeAndExtractWav(buffer);
+        relPath = fileName;
+      } else if (filePath) {
+        decoded = getOrDecodeAudio(filePath);
+      } else {
+        throw new Error('Missing filePath or wavBase64');
+      }
+
+      const prediction = predictWithMlp(model, decoded.mfcc);
+      const top1 = prediction.probabilities[0];
+      const top2 = prediction.probabilities[1] ?? null;
+      const margin = top2 ? prediction.confidence - top2.probability : prediction.confidence;
+      const closestCentroid = prediction.explainability?.centroidDistances[0] ?? null;
+
+      succeeded++;
+      confSum += prediction.confidence;
+      classCountMap.set(prediction.predictedClass, (classCountMap.get(prediction.predictedClass) ?? 0) + 1);
+
+      results.push({
+        fileName,
+        relativePath: relPath,
+        source,
+        ok: true,
+        durationSeconds: decoded.properties.durationSeconds,
+        rmsEnergy: decoded.properties.rmsEnergy,
+        predictedClass: top1?.className ?? prediction.predictedClass,
+        confidence: prediction.confidence,
+        runnerUpClass: top2?.className ?? null,
+        runnerUpProbability: top2?.probability ?? null,
+        margin: Number(margin.toFixed(4)),
+        probabilities: prediction.probabilities,
+        closestCentroidClass: closestCentroid?.className ?? null,
+        closestCentroidCosine: closestCentroid?.cosineSimilarity ?? null,
+      });
+    } catch (err) {
+      failed++;
+      results.push({
+        fileName,
+        relativePath: filePath || fileName,
+        source,
+        ok: false,
+        error: err instanceof Error ? err.message : 'Classification failed',
+      });
+    }
+  }
+
+  const classCounts = Array.from(classCountMap.entries())
+    .map(([className, count]) => ({ className, count }))
+    .sort((a, b) => b.count - a.count);
+  const avgConfidence = succeeded > 0 ? Number((confSum / succeeded).toFixed(4)) : 0;
+
+  recordActivity(
+    'prediction',
+    datasetId,
+    `Batch evaluated ${capped.length} audio clip(s)`,
+    `${succeeded} classified · avg confidence ${(avgConfidence * 100).toFixed(1)}%${failed > 0 ? ` · ${failed} failed` : ''}`
+  );
+
+  return {
+    datasetId,
+    totalItems: capped.length,
+    succeeded,
+    failed,
+    avgConfidence,
+    classCounts,
+    results,
+  };
+}
+
+export function exportTrainedModelJson(datasetId: DatasetId): {
+  contentType: string;
+  fileName: string;
+  body: string;
+} {
+  const model = getOrTrainModel(datasetId);
+  const artifact = serializeTrainedModelArtifact(model);
+  recordActivity(
+    'experiment',
+    datasetId,
+    `Exported trained model JSON (${model.architectureName})`,
+    `${model.totalParams.toLocaleString()} params · ${model.classes.length} classes · ${(model.testAccuracy * 100).toFixed(1)}% val acc`
+  );
+  return {
+    contentType: 'application/json; charset=utf-8',
+    fileName: `${datasetId}_${model.architectureId}_model.json`,
+    body: JSON.stringify(artifact, null, 2),
+  };
 }
 
 export function exportFilteredDataset(

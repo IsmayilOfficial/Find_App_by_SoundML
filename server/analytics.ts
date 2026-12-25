@@ -38,6 +38,9 @@ export interface SerializedModelSummary {
   uniqueSamples: number;
   duplicatesRemoved: number;
   leakageCount: number;
+  classWeighted: boolean;
+  augmentJitter: boolean;
+  classWeights: number[];
   cvSummary: CrossValidationSummary | null;
   history: EpochMetric[];
   perClassMetrics: ClassMetric[];
@@ -460,6 +463,15 @@ export function generateDiagnosticReport(params: {
     });
   }
 
+  if (!model.classWeighted && quality.classBalanceRatio < 0.65) {
+    hyperparameterRecommendations.push({
+      parameter: 'classWeighted',
+      currentValue: 'disabled (uniform)',
+      suggestedValue: 'enabled (balanced inverse-frequency)',
+      rationale: `Dataset class balance ratio is ${quality.classBalanceRatio}; enabling class-weighted cross-entropy prevents majority classes from dominating gradients.`,
+    });
+  }
+
   if (hyperparameterRecommendations.length === 0) {
     hyperparameterRecommendations.push({
       parameter: 'batchSize / learningRate',
@@ -535,6 +547,7 @@ export function generateDiagnosticReport(params: {
       : []),
     `- Train Accuracy: ${trainPct}% | Test Accuracy: ${testPct}%`,
     `- Macro Precision: ${(model.macroPrecision * 100).toFixed(1)}% | Macro Recall: ${(model.macroRecall * 100).toFixed(1)}% | Macro F1: ${macroF1Pct}%`,
+    `- Training Regularization: ${model.classWeighted ? 'Balanced Class Weights' : 'Uniform Weights'} | ${model.augmentJitter ? 'MFCC Jitter Augmentation' : 'No Augmentation'}`,
     `- Validation Loss: ${model.finalTestLoss.toFixed(4)} (Best Epoch ${model.bestEpoch}/${model.epochsTrained})`,
     ``,
     `## Dataset Quality (${quality.healthScore}/100)`,

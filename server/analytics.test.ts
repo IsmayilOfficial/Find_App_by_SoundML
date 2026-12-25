@@ -63,6 +63,9 @@ describe('dataset quality & deterministic diagnostics', () => {
       uniqueSamples: 100,
       duplicatesRemoved: 0,
       leakageCount: 0,
+      classWeighted: false,
+      augmentJitter: false,
+      classWeights: [1, 1],
       cvSummary: null,
       history: [],
       perClassMetrics: [
@@ -83,6 +86,7 @@ describe('dataset quality & deterministic diagnostics', () => {
     assert.equal(report.confusionInsights[0].predictedClass, 'game');
     assert.ok(report.hyperparameterRecommendations.length >= 1);
     assert.ok(report.markdownSummary.includes('Experiment Diagnostic Report'));
+    assert.ok(report.markdownSummary.includes('Training Regularization'));
 
     const leakedReport = generateDiagnosticReport({
       datasetId: 'dataset',

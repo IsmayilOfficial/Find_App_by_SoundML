@@ -283,6 +283,8 @@ export function App() {
     architectureId: ModelArchitectureId;
     splitStrategy: SplitStrategy;
     cvFolds?: number;
+    classWeighted?: boolean;
+    augmentJitter?: boolean;
     experimentName?: string;
   }) => {
     if (pollTimerRef.current !== null) {

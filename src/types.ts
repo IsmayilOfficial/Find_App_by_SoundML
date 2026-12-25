@@ -67,11 +67,69 @@ export interface InspectedSample {
   spectrogram: SpectrogramData;
 }
 
+export interface MfccDivergenceBand {
+  bandIndex: number;
+  clipValue: number;
+  predictedCentroid: number;
+  runnerUpCentroid: number | null;
+  zDiffFromPredicted: number;
+}
+
+export interface PredictionExplainability {
+  predictedClass: string;
+  runnerUpClass: string | null;
+  predictedCentroidMfcc: number[];
+  runnerUpCentroidMfcc: number[] | null;
+  centroidDistances: Array<{
+    className: string;
+    cosineSimilarity: number;
+    standardizedDistance: number;
+  }>;
+  topMatchingBands: MfccDivergenceBand[];
+  topDivergingBands: MfccDivergenceBand[];
+}
+
 export interface PredictionResult {
   predictedClass: string;
   confidence: number;
   probabilities: Array<{ className: string; probability: number }>;
   mfcc: number[];
+  explainability?: PredictionExplainability;
+}
+
+export interface BatchPredictionItemInput {
+  filePath?: string;
+  fileName?: string;
+  wavBase64?: string;
+  source?: 'dataset' | 'upload';
+}
+
+export interface BatchPredictionItemResult {
+  fileName: string;
+  relativePath: string;
+  source: 'dataset' | 'upload';
+  ok: boolean;
+  error?: string;
+  durationSeconds?: number;
+  rmsEnergy?: number;
+  predictedClass?: string;
+  confidence?: number;
+  runnerUpClass?: string | null;
+  runnerUpProbability?: number | null;
+  margin?: number;
+  probabilities?: Array<{ className: string; probability: number }>;
+  closestCentroidClass?: string | null;
+  closestCentroidCosine?: number | null;
+}
+
+export interface BatchPredictionResponse {
+  datasetId: DatasetId;
+  totalItems: number;
+  succeeded: number;
+  failed: number;
+  avgConfidence: number;
+  classCounts: Array<{ className: string; count: number }>;
+  results: BatchPredictionItemResult[];
 }
 
 export interface EpochMetric {
@@ -138,6 +196,9 @@ export interface ModelSummary {
   uniqueSamples: number;
   duplicatesRemoved: number;
   leakageCount: number;
+  classWeighted: boolean;
+  augmentJitter: boolean;
+  classWeights: number[];
   cvSummary: CrossValidationSummary | null;
   history: EpochMetric[];
   perClassMetrics: ClassMetric[];
@@ -259,6 +320,8 @@ export interface TrainingJobStatus {
   architectureId: ModelArchitectureId;
   splitStrategy: SplitStrategy;
   cvFolds: number;
+  classWeighted: boolean;
+  augmentJitter: boolean;
   currentFold: number;
   totalFolds: number;
   currentStep: number;

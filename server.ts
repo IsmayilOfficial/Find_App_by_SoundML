@@ -5,6 +5,7 @@ import {
   buildDiagnosticAnalysis,
   deleteExperiment,
   exportFilteredDataset,
+  exportTrainedModelJson,
   getDatasetOverview,
   getDatasetQuality,
   getTrainingJobStatus,
@@ -13,6 +14,7 @@ import {
   listExperiments,
   listPredictionHistory,
   listStandaloneTestFiles,
+  predictBatchAudio,
   predictFromDatasetFile,
   predictFromWavBuffer,
   resetModelToBaseline,
@@ -189,6 +191,29 @@ async function startServer() {
     }
   });
 
+  app.post('/api/predict/batch', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.body?.datasetId);
+      const items = Array.isArray(req.body?.items) ? req.body.items : [];
+      const result = predictBatchAudio(datasetId, items);
+      res.json(result);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Batch evaluation failed' });
+    }
+  });
+
+  app.get('/api/models/:datasetId/export', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.params.datasetId);
+      const exported = exportTrainedModelJson(datasetId);
+      res.setHeader('Content-Type', exported.contentType);
+      res.setHeader('Content-Disposition', `attachment; filename="${exported.fileName}"`);
+      res.send(exported.body);
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to export trained model' });
+    }
+  });
+
   app.post('/api/train', (req, res) => {
     try {
       const datasetId = parseDatasetId(req.body?.datasetId);
@@ -198,6 +223,8 @@ async function startServer() {
       const architectureId = parseArchitectureId(req.body?.architectureId);
       const splitStrategy = parseSplitStrategy(req.body?.splitStrategy);
       const cvFolds = parseCvFolds(req.body?.cvFolds);
+      const classWeighted = typeof req.body?.classWeighted === 'boolean' ? req.body.classWeighted : undefined;
+      const augmentJitter = typeof req.body?.augmentJitter === 'boolean' ? req.body.augmentJitter : undefined;
       const experimentName = typeof req.body?.experimentName === 'string' ? req.body.experimentName : undefined;
       const { model, experiment } = retrainModel(datasetId, {
         epochs,
@@ -206,6 +233,8 @@ async function startServer() {
         architectureId,
         splitStrategy,
         cvFolds,
+        classWeighted,
+        augmentJitter,
         experimentName,
       });
       res.json({ model, experiment });
@@ -223,6 +252,8 @@ async function startServer() {
       const architectureId = parseArchitectureId(req.body?.architectureId);
       const splitStrategy = parseSplitStrategy(req.body?.splitStrategy);
       const cvFolds = parseCvFolds(req.body?.cvFolds);
+      const classWeighted = typeof req.body?.classWeighted === 'boolean' ? req.body.classWeighted : undefined;
+      const augmentJitter = typeof req.body?.augmentJitter === 'boolean' ? req.body.augmentJitter : undefined;
       const experimentName = typeof req.body?.experimentName === 'string' ? req.body.experimentName : undefined;
       const job = startAsyncTraining(datasetId, {
         epochs,
@@ -231,6 +262,8 @@ async function startServer() {
         architectureId,
         splitStrategy,
         cvFolds,
+        classWeighted,
+        augmentJitter,
         experimentName,
       });
       res.json(job);

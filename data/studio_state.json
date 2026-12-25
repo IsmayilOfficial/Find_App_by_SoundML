@@ -694,7 +694,10 @@
             "params": 1285,
             "activation": "softmax"
           }
-        ]
+        ],
+        "classWeighted": false,
+        "augmentJitter": false,
+        "classWeights": []
       }
     },
     {
@@ -1285,12 +1288,163 @@
             "params": 1285,
             "activation": "softmax"
           }
-        ]
+        ],
+        "classWeighted": false,
+        "augmentJitter": false,
+        "classWeights": []
       }
     }
   ],
-  "predictionHistory": [],
+  "predictionHistory": [
+    {
+      "id": "pred-1798157144581-4",
+      "timestamp": "2026-12-25T00:05:44.581Z",
+      "datasetId": "datasetM2",
+      "fileName": "ab12.wav",
+      "relativePath": "ab12.wav",
+      "source": "dataset",
+      "predictedClass": "swipe",
+      "confidence": 0.943311,
+      "probabilities": [
+        {
+          "className": "swipe",
+          "probability": 0.943311
+        },
+        {
+          "className": "tap",
+          "probability": 0.056115
+        },
+        {
+          "className": "double_tap",
+          "probability": 0.000561
+        },
+        {
+          "className": "zoom",
+          "probability": 0.000013
+        },
+        {
+          "className": "long_tap",
+          "probability": 0
+        }
+      ],
+      "durationSeconds": 68.67251700680272
+    },
+    {
+      "id": "pred-1798157095359-1",
+      "timestamp": "2026-12-25T00:04:55.359Z",
+      "datasetId": "datasetM2",
+      "fileName": "ab12.wav",
+      "relativePath": "ab12.wav",
+      "source": "dataset",
+      "predictedClass": "swipe",
+      "confidence": 0.943311,
+      "probabilities": [
+        {
+          "className": "swipe",
+          "probability": 0.943311
+        },
+        {
+          "className": "tap",
+          "probability": 0.056115
+        },
+        {
+          "className": "double_tap",
+          "probability": 0.000561
+        },
+        {
+          "className": "zoom",
+          "probability": 0.000013
+        },
+        {
+          "className": "long_tap",
+          "probability": 0
+        }
+      ],
+      "durationSeconds": 68.67251700680272
+    },
+    {
+      "id": "pred-1798156972870-1",
+      "timestamp": "2026-12-25T00:02:52.870Z",
+      "datasetId": "datasetM2",
+      "fileName": "ab12.wav",
+      "relativePath": "ab12.wav",
+      "source": "dataset",
+      "predictedClass": "swipe",
+      "confidence": 0.943311,
+      "probabilities": [
+        {
+          "className": "swipe",
+          "probability": 0.943311
+        },
+        {
+          "className": "tap",
+          "probability": 0.056115
+        },
+        {
+          "className": "double_tap",
+          "probability": 0.000561
+        },
+        {
+          "className": "zoom",
+          "probability": 0.000013
+        },
+        {
+          "className": "long_tap",
+          "probability": 0
+        }
+      ],
+      "durationSeconds": 68.67251700680272
+    }
+  ],
   "activityFeed": [
+    {
+      "id": "act-1798157144581-5",
+      "timestamp": "2026-12-25T00:05:44.581Z",
+      "type": "prediction",
+      "datasetId": "datasetM2",
+      "title": "Classified ab12.wav as swipe",
+      "detail": "Confidence 94.3% via dataset"
+    },
+    {
+      "id": "act-1798157137436-3",
+      "timestamp": "2026-12-25T00:05:37.436Z",
+      "type": "prediction",
+      "datasetId": "datasetM2",
+      "title": "Batch evaluated 50 audio clip(s)",
+      "detail": "50 classified · avg confidence 85.9%"
+    },
+    {
+      "id": "act-1798157095359-2",
+      "timestamp": "2026-12-25T00:04:55.359Z",
+      "type": "prediction",
+      "datasetId": "datasetM2",
+      "title": "Classified ab12.wav as swipe",
+      "detail": "Confidence 94.3% via dataset"
+    },
+    {
+      "id": "act-1798156975479-4",
+      "timestamp": "2026-12-25T00:02:55.479Z",
+      "type": "experiment",
+      "datasetId": "datasetM2",
+      "title": "Exported trained model JSON (Sequential MLP (Default))",
+      "detail": "77,573 params · 5 classes · 76.9% val acc"
+    },
+    {
+      "id": "act-1798156975462-3",
+      "timestamp": "2026-12-25T00:02:55.462Z",
+      "type": "prediction",
+      "datasetId": "datasetM2",
+      "title": "Batch evaluated 4 audio clip(s)",
+      "detail": "4 classified · avg confidence 98.6%"
+    },
+    {
+      "id": "act-1798156972871-2",
+      "timestamp": "2026-12-25T00:02:52.871Z",
+      "type": "prediction",
+      "datasetId": "datasetM2",
+      "title": "Classified ab12.wav as swipe",
+      "detail": "Confidence 94.3% via dataset"
+    },
     {
       "id": "act-1798155910443-2",
       "timestamp": "2026-12-24T23:45:10.443Z",

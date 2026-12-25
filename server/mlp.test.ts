@@ -4,7 +4,9 @@ import {
   computeClassificationMetrics,
   countOverlapLeakage,
   deduplicateSamples,
+  hydrateTrainedModelArtifact,
   predictWithMlp,
+  serializeTrainedModelArtifact,
   trainMlpClassifier,
   trainMlpClassifierAsync,
   type MlpSample,
@@ -140,5 +142,45 @@ describe('MLP classifier & metrics', () => {
     assert.equal(cmSum, base.length);
     assert.equal(model.testSamples, base.length);
     assert.ok(model.cvSummary.meanValAccuracy >= 0.8);
+  });
+
+  it('computes class weights, centroid explainability, and lossless artifact serialization round-trip', () => {
+    const base = generateSeparableSamples(8);
+    // Add imbalance: 6 more alpha samples
+    const extraAlpha = generateSeparableSamples(6).filter((s) => s.className === 'alpha').map((s, idx) => ({
+      ...s,
+      id: `extra-alpha-${idx}`,
+      fileName: `extra_alpha_${idx}.wav`,
+    }));
+    const imbalanced = [...base, ...extraAlpha];
+
+    const model = trainMlpClassifier('datasetM2', imbalanced, {
+      epochs: 25,
+      batchSize: 12,
+      architectureId: 'compact_mlp',
+      classWeighted: true,
+      augmentJitter: true,
+    });
+
+    assert.equal(model.classWeighted, true);
+    assert.equal(model.augmentJitter, true);
+    assert.equal(model.classWeights.length, 3);
+    assert.ok(model.classWeights[0] < model.classWeights[1], 'Majority alpha class should get smaller weight than minority beta');
+    assert.equal(model.classCentroids.length, 3);
+
+    const pred = predictWithMlp(model, base[0].features);
+    assert.ok(pred.explainability !== undefined);
+    assert.equal(pred.explainability.predictedClass, pred.predictedClass);
+    assert.equal(pred.explainability.centroidDistances.length, 3);
+    assert.equal(pred.explainability.topMatchingBands.length, 6);
+    assert.equal(pred.explainability.topDivergingBands.length, 6);
+
+    const artifact = serializeTrainedModelArtifact(model);
+    const hydrated = hydrateTrainedModelArtifact(JSON.parse(JSON.stringify(artifact)));
+    assert.ok(hydrated !== null);
+    const hydratedPred = predictWithMlp(hydrated, base[0].features);
+    assert.equal(hydratedPred.predictedClass, pred.predictedClass);
+    assert.equal(hydratedPred.confidence, pred.confidence);
+    assert.deepEqual(hydratedPred.explainability, pred.explainability);
   });
 });

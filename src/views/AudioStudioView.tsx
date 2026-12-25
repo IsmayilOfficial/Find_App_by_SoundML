@@ -2,13 +2,20 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
   AudioLines,
+  Download,
+  Eye,
+  FolderUp,
+  Layers,
   Mic,
   Pause,
   Play,
+  Sparkles,
   Square,
   Upload,
 } from 'lucide-react';
 import type {
+  BatchPredictionItemInput,
+  BatchPredictionResponse,
   DatasetId,
   InspectedSample,
   PredictionHistoryEntry,
@@ -16,11 +23,13 @@ import type {
   TestFileEntry,
 } from '../types';
 import { useAudioRecorder } from '../hooks/useAudioRecorder';
+import { predictBatchRequest } from '../services/api';
+import { downloadTextFile } from '../utils/exportData';
 import { blobToBase64, decodeAnyAudioFileToWavBlob } from '../utils/wavRecorder';
 import { WaveformZoomChart } from '../components/charts/WaveformZoomChart';
 import { SpectrogramCanvas } from '../components/charts/SpectrogramCanvas';
 import { MfccHeatmapCanvas } from '../components/charts/MfccHeatmapCanvas';
-import { MfccMeanBarChart } from '../components/charts/TrainingCharts';
+import { MfccCentroidOverlayChart, MfccMeanBarChart } from '../components/charts/TrainingCharts';
 
 interface AudioStudioViewProps {
   datasetId: DatasetId;
@@ -56,10 +65,19 @@ export function AudioStudioView({
   const [localError, setLocalError] = useState<string | null>(null);
   const [decodingAudio, setDecodingAudio] = useState(false);
   const [showNormalized, setShowNormalized] = useState(false);
+  const [excludeDcBand, setExcludeDcBand] = useState(true);
   const [isPlaying, setIsPlaying] = useState(false);
   const [currentTime, setCurrentTime] = useState(0);
 
+  const [batchLoading, setBatchLoading] = useState(false);
+  const [batchError, setBatchError] = useState<string | null>(null);
+  const [batchResult, setBatchResult] = useState<BatchPredictionResponse | null>(null);
+  const [batchUploadedAssets, setBatchUploadedAssets] = useState<
+    Record<string, { fileName: string; wavBase64: string; previewUrl: string }>
+  >({});
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const batchFileInputRef = useRef<HTMLInputElement | null>(null);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const recorder = useAudioRecorder();
 
@@ -67,6 +85,11 @@ export function AudioStudioView({
     setIsPlaying(false);
     setCurrentTime(0);
   }, [activeAudioUrl]);
+
+  useEffect(() => {
+    setBatchResult(null);
+    setBatchError(null);
+  }, [datasetId]);
 
   const handleFile = async (file: File) => {
     setLocalError(null);
@@ -123,6 +146,102 @@ export function AudioStudioView({
     } else {
       el.pause();
     }
+  };
+
+  const handleEvaluateSampleClips = async () => {
+    if (testFiles.length === 0) return;
+    setBatchLoading(true);
+    setBatchError(null);
+    try {
+      const items: BatchPredictionItemInput[] = testFiles.map((tf) => ({
+        filePath: tf.relativePath,
+        fileName: tf.fileName,
+        source: 'dataset',
+      }));
+      const res = await predictBatchRequest(datasetId, items);
+      setBatchResult(res);
+    } catch (err) {
+      setBatchError(err instanceof Error ? err.message : 'Batch evaluation failed');
+    } finally {
+      setBatchLoading(false);
+    }
+  };
+
+  const handleBatchFilesSelected = async (files: FileList | null) => {
+    if (!files || files.length === 0) return;
+    setBatchLoading(true);
+    setBatchError(null);
+    try {
+      const supportedExts = ['.wav', '.mp3', '.m4a', '.ogg', '.webm', '.flac'];
+      const selected = Array.from(files).slice(0, 25);
+      const items: BatchPredictionItemInput[] = [];
+      const uploadedMap: Record<string, { fileName: string; wavBase64: string; previewUrl: string }> = {};
+
+      for (const file of selected) {
+        const lowerName = file.name.toLowerCase();
+        const isSupported = supportedExts.some((ext) => lowerName.endsWith(ext)) || file.type.startsWith('audio/');
+        if (!isSupported) continue;
+        let targetBlob: Blob = file;
+        let targetName = file.name;
+        if (!lowerName.endsWith('.wav')) {
+          targetBlob = await decodeAnyAudioFileToWavBlob(file);
+          targetName = `${file.name.replace(/\.[^.]+$/, '') || 'audio'}.wav`;
+        }
+        const wavBase64 = await blobToBase64(targetBlob);
+        const previewUrl = URL.createObjectURL(targetBlob);
+        uploadedMap[targetName] = { fileName: targetName, wavBase64, previewUrl };
+        items.push({ fileName: targetName, wavBase64, source: 'upload' });
+      }
+
+      if (items.length === 0) {
+        setBatchError('No supported WAV, MP3, M4A, OGG, WebM, or FLAC files selected.');
+        return;
+      }
+
+      setBatchUploadedAssets((prev) => ({ ...prev, ...uploadedMap }));
+      const res = await predictBatchRequest(datasetId, items);
+      setBatchResult(res);
+    } catch (err) {
+      setBatchError(err instanceof Error ? err.message : 'Failed to process batch audio files');
+    } finally {
+      setBatchLoading(false);
+    }
+  };
+
+  const handleExportBatchCsv = () => {
+    if (!batchResult) return;
+    const header =
+      'fileName,source,predictedClass,confidence,runnerUpClass,runnerUpProbability,margin,closestCentroidClass,closestCentroidCosine,durationSeconds,status,error';
+    const rows = batchResult.results.map((r) =>
+      [
+        r.fileName,
+        r.source,
+        r.predictedClass ?? '',
+        r.confidence ?? '',
+        r.runnerUpClass ?? '',
+        r.runnerUpProbability ?? '',
+        r.margin ?? '',
+        r.closestCentroidClass ?? '',
+        r.closestCentroidCosine ?? '',
+        r.durationSeconds ?? '',
+        r.ok ? 'ok' : 'error',
+        r.error ? `"${r.error.replace(/"/g, '""')}"` : '',
+      ].join(',')
+    );
+    downloadTextFile(
+      [header, ...rows].join('\n'),
+      'text/csv;charset=utf-8',
+      `${datasetId}_batch_predictions.csv`
+    );
+  };
+
+  const handleExportBatchJson = () => {
+    if (!batchResult) return;
+    downloadTextFile(
+      JSON.stringify(batchResult, null, 2),
+      'application/json;charset=utf-8',
+      `${datasetId}_batch_predictions.json`
+    );
   };
 
   const peakAbs = activeSample
@@ -491,6 +610,318 @@ export function AudioStudioView({
           </div>
         </section>
       )}
+
+      {/* Audio Explainability: Clip MFCC Profile vs Class Centroids */}
+      {activeSample && activePrediction?.explainability && (
+        <section
+          data-testid="centroid-explainability-panel"
+          className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#12151C] p-5 space-y-4"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-violet-500" />
+                <span>MFCC Explainability · Clip vs Class Centroids</span>
+              </h3>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                Comparing <span className="font-mono">{activeSample.fileName}</span> against learned{' '}
+                <span className="font-semibold text-violet-600 dark:text-violet-400">
+                  {activePrediction.explainability.predictedClass}
+                </span>{' '}
+                {activePrediction.explainability.runnerUpClass ? (
+                  <>
+                    and runner-up{' '}
+                    <span className="font-semibold text-amber-600 dark:text-amber-400">
+                      {activePrediction.explainability.runnerUpClass}
+                    </span>{' '}
+                    spectral centroids
+                  </>
+                ) : (
+                  'spectral centroid'
+                )}
+              </p>
+            </div>
+            <label className="inline-flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={excludeDcBand}
+                onChange={(e) => setExcludeDcBand(e.target.checked)}
+                className="rounded accent-violet-600"
+              />
+              <span>Zoom MFCC[1..39] (Hide DC Energy Band 0)</span>
+            </label>
+          </div>
+
+          <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
+            <div className="xl:col-span-7 space-y-2">
+              <MfccCentroidOverlayChart
+                clipMfcc={activeSample.mfcc}
+                predictedCentroid={activePrediction.explainability.predictedCentroidMfcc}
+                runnerUpCentroid={activePrediction.explainability.runnerUpCentroidMfcc}
+                predictedClass={activePrediction.explainability.predictedClass}
+                runnerUpClass={activePrediction.explainability.runnerUpClass}
+                excludeDc={excludeDcBand}
+              />
+              <div className="flex flex-wrap items-center gap-4 text-[11px] text-slate-500 dark:text-slate-400">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-4 rounded-xs bg-blue-500" />
+                  <span>Clip MFCC</span>
+                </span>
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="h-2 w-4 rounded-xs bg-violet-500" />
+                  <span>Predicted Centroid ({activePrediction.explainability.predictedClass})</span>
+                </span>
+                {activePrediction.explainability.runnerUpClass && (
+                  <span className="inline-flex items-center gap-1.5">
+                    <span className="h-0.5 w-4 border-t-2 border-dashed border-amber-500" />
+                    <span>Runner-Up Centroid ({activePrediction.explainability.runnerUpClass})</span>
+                  </span>
+                )}
+              </div>
+            </div>
+
+            <div className="xl:col-span-5 space-y-3">
+              <div className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                Standardized Centroid Proximity
+              </div>
+              <div className="space-y-1.5">
+                {activePrediction.explainability.centroidDistances.map((cd) => {
+                  const isPredicted = cd.className === activePrediction.explainability?.predictedClass;
+                  return (
+                    <div
+                      key={cd.className}
+                      className={`flex items-center justify-between rounded-lg border px-3 py-1.5 text-xs ${
+                        isPredicted
+                          ? 'border-violet-500/40 bg-violet-500/10 text-slate-900 dark:text-slate-100 font-semibold'
+                          : 'border-slate-200 dark:border-white/[0.06] bg-slate-50 dark:bg-[#0D1017] text-slate-600 dark:text-slate-300'
+                      }`}
+                    >
+                      <span>{cd.className}</span>
+                      <div className="flex items-center gap-3 font-mono text-[11px] tabular-nums">
+                        <span title="Cosine similarity in standardized MFCC space">
+                          cos {cd.cosineSimilarity.toFixed(3)}
+                        </span>
+                        <span className="text-slate-400">|</span>
+                        <span title="Euclidean L2 distance in standardized MFCC space">
+                          L2 {cd.standardizedDistance.toFixed(2)}
+                        </span>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5 pt-1">
+                <div className="rounded-lg border border-emerald-500/20 bg-emerald-500/5 p-2.5 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                    Closest Matching Bands
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {activePrediction.explainability.topMatchingBands.slice(0, 4).map((b) => (
+                      <span
+                        key={b.bandIndex}
+                        title={`Clip ${b.clipValue} vs Centroid ${b.predictedCentroid} (|Δz|=${b.zDiffFromPredicted})`}
+                        className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10px] text-emerald-800 dark:text-emerald-200"
+                      >
+                        B{b.bandIndex} ({b.zDiffFromPredicted.toFixed(2)}σ)
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div className="rounded-lg border border-amber-500/20 bg-amber-500/5 p-2.5 space-y-1.5">
+                  <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+                    Largest Diverging Bands
+                  </div>
+                  <div className="flex flex-wrap gap-1">
+                    {activePrediction.explainability.topDivergingBands.slice(0, 4).map((b) => (
+                      <span
+                        key={b.bandIndex}
+                        title={`Clip ${b.clipValue} vs Centroid ${b.predictedCentroid} (|Δz|=${b.zDiffFromPredicted})`}
+                        className="rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] text-amber-800 dark:text-amber-200"
+                      >
+                        B{b.bandIndex} ({b.zDiffFromPredicted.toFixed(2)}σ)
+                      </span>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      )}
+
+      {/* Batch Audio Evaluation */}
+      <section
+        data-testid="batch-eval-panel"
+        className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#12151C] p-5 space-y-4"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
+              <Layers className="h-4 w-4 text-blue-500" />
+              <span>Batch Audio Evaluation</span>
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Run multi-file inference across uploaded WAV/MP3/M4A/OGG/WebM clips or all {testFiles.length} sample clips
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <input
+              ref={batchFileInputRef}
+              type="file"
+              multiple
+              accept=".wav,.mp3,.m4a,.ogg,.webm,.flac,audio/*"
+              data-testid="batch-file-input"
+              className="hidden"
+              onChange={(e) => {
+                void handleBatchFilesSelected(e.target.files);
+                e.target.value = '';
+              }}
+            />
+            <button
+              type="button"
+              onClick={() => batchFileInputRef.current?.click()}
+              disabled={batchLoading}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-white/[0.1] bg-slate-50 dark:bg-[#181C26] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-violet-500/50 disabled:opacity-50"
+            >
+              <FolderUp className="h-3.5 w-3.5 text-violet-500" />
+              <span>Upload Batch Files</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="evaluate-sample-clips-btn"
+              onClick={() => void handleEvaluateSampleClips()}
+              disabled={batchLoading || testFiles.length === 0}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5 fill-current" />
+              <span>{batchLoading ? 'Evaluating...' : `Evaluate All ${testFiles.length} Sample Clips`}</span>
+            </button>
+
+            {batchResult && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleExportBatchCsv}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/[0.1] px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>CSV</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={handleExportBatchJson}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-white/[0.1] px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-white/[0.06]"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  <span>JSON</span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {batchError && (
+          <div className="rounded-lg border border-red-500/30 bg-red-500/10 px-3 py-2 text-xs text-red-700 dark:text-red-300">
+            {batchError}
+          </div>
+        )}
+
+        {batchResult && (
+          <div className="space-y-3">
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div className="rounded-lg border border-slate-200 dark:border-white/[0.06] bg-slate-50 dark:bg-[#0D1017] p-3">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Clips Evaluated</div>
+                <div className="mt-0.5 font-mono text-base font-bold tabular-nums text-slate-900 dark:text-slate-100">
+                  {batchResult.succeeded} / {batchResult.totalItems}
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 dark:border-white/[0.06] bg-slate-50 dark:bg-[#0D1017] p-3">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400">Avg Confidence</div>
+                <div className="mt-0.5 font-mono text-base font-bold tabular-nums text-violet-600 dark:text-violet-400">
+                  {(batchResult.avgConfidence * 100).toFixed(1)}%
+                </div>
+              </div>
+              <div className="col-span-2 rounded-lg border border-slate-200 dark:border-white/[0.06] bg-slate-50 dark:bg-[#0D1017] p-3">
+                <div className="text-[11px] text-slate-500 dark:text-slate-400 mb-1">Predicted Class Breakdown</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {batchResult.classCounts.map((c) => (
+                    <span
+                      key={c.className}
+                      className="rounded border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#12151C] px-2 py-0.5 font-mono text-[11px] text-slate-700 dark:text-slate-200"
+                    >
+                      {c.className}: {c.count}
+                    </span>
+                  ))}
+                </div>
+              </div>
+            </div>
+
+            <div className="overflow-x-auto max-h-72 overflow-y-auto">
+              <table className="w-full text-left text-xs">
+                <thead>
+                  <tr className="border-b border-slate-200 dark:border-white/[0.08] text-slate-500 dark:text-slate-400">
+                    <th className="py-2 pr-3 font-medium">File</th>
+                    <th className="py-2 px-2 font-medium">Predicted Class</th>
+                    <th className="py-2 px-2 font-medium text-right">Confidence</th>
+                    <th className="py-2 px-2 font-medium text-right">Margin</th>
+                    <th className="py-2 px-2 font-medium">Closest Centroid</th>
+                    <th className="py-2 px-2 font-medium text-right">Duration</th>
+                    <th className="py-2 pl-2 font-medium text-right">Inspect</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-white/[0.05]">
+                  {batchResult.results.map((row, idx) => (
+                    <tr key={`${row.fileName}-${idx}`}>
+                      <td className="py-2 pr-3 font-mono text-slate-800 dark:text-slate-200">{row.fileName}</td>
+                      <td className="py-2 px-2 font-semibold text-violet-600 dark:text-violet-400">
+                        {row.ok ? row.predictedClass : <span className="text-red-500">{row.error}</span>}
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono tabular-nums">
+                        {row.confidence !== undefined ? `${(row.confidence * 100).toFixed(1)}%` : '--'}
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-500">
+                        {row.margin !== undefined ? `+${(row.margin * 100).toFixed(1)} pts` : '--'}
+                      </td>
+                      <td className="py-2 px-2 font-mono text-[11px] text-slate-600 dark:text-slate-300">
+                        {row.closestCentroidClass
+                          ? `${row.closestCentroidClass} (${(row.closestCentroidCosine ?? 0).toFixed(2)})`
+                          : '--'}
+                      </td>
+                      <td className="py-2 px-2 text-right font-mono tabular-nums text-slate-500">
+                        {row.durationSeconds !== undefined ? `${row.durationSeconds.toFixed(2)}s` : '--'}
+                      </td>
+                      <td className="py-2 pl-2 text-right">
+                        {row.ok && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              if (row.source === 'dataset') {
+                                onPredictFile(row.relativePath);
+                              } else {
+                                const asset = batchUploadedAssets[row.fileName];
+                                if (asset) {
+                                  onPredictWavBase64(asset.fileName, asset.wavBase64, asset.previewUrl, 'upload');
+                                }
+                              }
+                            }}
+                            className="inline-flex items-center gap-1 rounded border border-slate-200 dark:border-white/[0.1] px-2 py-0.5 text-[11px] text-blue-600 dark:text-blue-400 hover:bg-blue-500/10"
+                          >
+                            <Eye className="h-3 w-3" />
+                            <span>Inspect</span>
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* Prediction History Table */}
       <section className="rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#12151C] p-5 space-y-4">
