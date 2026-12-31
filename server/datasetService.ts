@@ -150,12 +150,32 @@ export interface BatchPredictionResponse {
   results: BatchPredictionItemResult[];
 }
 
+export interface DatasetCatalogEntry {
+  id: DatasetId;
+  name: string;
+  description: string;
+  csvName: string;
+  isCustom: boolean;
+  totalRows: number;
+  classCount: number;
+  createdAt: string | null;
+}
+
+export interface CustomDatasetImportSample {
+  fileName: string;
+  className: string;
+  fold?: number;
+  wavBase64: string;
+}
+
 const ROOT_DIR = process.cwd();
 const DATASET_DIR = path.join(ROOT_DIR, 'dataset');
 const AUDIO_DIR = path.join(DATASET_DIR, 'audio');
+const CUSTOM_AUDIO_DIR = path.join(AUDIO_DIR, 'custom');
 const STATE_DIR = path.join(ROOT_DIR, 'data');
 const MODELS_DIR = path.join(STATE_DIR, 'models');
 const STATE_FILE = path.join(STATE_DIR, 'studio_state.json');
+const CUSTOM_DATASETS_FILE = path.join(STATE_DIR, 'custom_datasets.json');
 
 interface PersistedStudioState {
   version: number;
@@ -170,6 +190,7 @@ const qualityCache = new Map<DatasetId, DatasetQualityReport>();
 const experimentsStore: ExperimentRecord[] = [];
 const predictionHistory: PredictionHistoryEntry[] = [];
 const activityFeed: ActivityEvent[] = [];
+const customDatasets: DatasetCatalogEntry[] = [];
 
 interface InternalJob extends TrainingJobStatus {
   cancelRequested: boolean;
@@ -179,6 +200,92 @@ const trainingJobs = new Map<string, InternalJob>();
 let idCounter = 1;
 function nextId(prefix: string): string {
   return `${prefix}-${Date.now()}-${idCounter++}`;
+}
+
+function loadCustomDatasets(): void {
+  try {
+    if (!fs.existsSync(CUSTOM_DATASETS_FILE)) return;
+    const raw = fs.readFileSync(CUSTOM_DATASETS_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as unknown;
+    if (Array.isArray(parsed)) {
+      for (const entry of parsed) {
+        if (
+          entry &&
+          typeof entry === 'object' &&
+          typeof (entry as DatasetCatalogEntry).id === 'string' &&
+          typeof (entry as DatasetCatalogEntry).csvName === 'string'
+        ) {
+          const csvPath = path.join(DATASET_DIR, (entry as DatasetCatalogEntry).csvName);
+          if (fs.existsSync(csvPath)) {
+            customDatasets.push({ ...(entry as DatasetCatalogEntry), isCustom: true });
+          }
+        }
+      }
+    }
+  } catch {
+    // Gracefully start with built-in datasets only
+  }
+}
+
+function persistCustomDatasets(): void {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    const tmpPath = `${CUSTOM_DATASETS_FILE}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(customDatasets, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, CUSTOM_DATASETS_FILE);
+  } catch {
+    // Non-fatal
+  }
+}
+
+loadCustomDatasets();
+
+export function isCustomDatasetId(datasetId: DatasetId): boolean {
+  return customDatasets.some((d) => d.id === datasetId);
+}
+
+export function isValidDatasetId(datasetId: string): boolean {
+  return datasetId === 'datasetM2' || datasetId === 'dataset' || isCustomDatasetId(datasetId);
+}
+
+export function getDatasetLabel(datasetId: DatasetId): string {
+  if (datasetId === 'datasetM2') return 'Touch Gestures';
+  if (datasetId === 'dataset') return 'App Categories';
+  return customDatasets.find((d) => d.id === datasetId)?.name ?? datasetId;
+}
+
+function getDatasetCsvName(datasetId: DatasetId): string {
+  if (datasetId === 'datasetM2') return 'datasetM2.csv';
+  if (datasetId === 'dataset') return 'dataset.csv';
+  const entry = customDatasets.find((d) => d.id === datasetId);
+  if (!entry) throw new Error(`Unknown dataset: ${datasetId}`);
+  return entry.csvName;
+}
+
+export function listAvailableDatasets(): DatasetCatalogEntry[] {
+  const builtins: DatasetCatalogEntry[] = [
+    {
+      id: 'datasetM2',
+      name: 'Touch Gestures',
+      description: 'Original 5-class smartphone touch gesture acoustic corpus (datasetM2.csv)',
+      csvName: 'datasetM2.csv',
+      isCustom: false,
+      totalRows: 207,
+      classCount: 5,
+      createdAt: null,
+    },
+    {
+      id: 'dataset',
+      name: 'App Categories',
+      description: 'Original 5-class mobile app interaction acoustic corpus (dataset.csv)',
+      csvName: 'dataset.csv',
+      isCustom: false,
+      totalRows: 127,
+      classCount: 5,
+      createdAt: null,
+    },
+  ];
+  return [...builtins, ...customDatasets];
 }
 
 function loadPersistedState(): void {
@@ -319,10 +426,11 @@ interface RawCsvRow {
 }
 
 function readRawCsvRows(datasetId: DatasetId): RawCsvRow[] {
-  const csvFile = datasetId === 'datasetM2' ? 'datasetM2.csv' : 'dataset.csv';
+  const csvFile = getDatasetCsvName(datasetId);
   const csvPath = path.join(DATASET_DIR, csvFile);
   const content = fs.readFileSync(csvPath, 'utf-8').trim();
   const lines = content.split(/\r?\n/).slice(1);
+  const isCustom = isCustomDatasetId(datasetId);
 
   return lines
     .filter((line) => line.trim().length > 0)
@@ -331,7 +439,9 @@ function readRawCsvRows(datasetId: DatasetId): RawCsvRow[] {
         .split(',')
         .map((s) => s.trim());
       const fold = Number.parseInt(foldStr, 10);
-      const relativePath = `fold${fold}/${sliceFileName}`;
+      const relativePath = isCustom
+        ? `custom/${datasetId}/fold${fold}/${sliceFileName}`
+        : `fold${fold}/${sliceFileName}`;
       const fullPath = path.join(AUDIO_DIR, relativePath);
       return {
         rowIndex: index + 1,
@@ -345,6 +455,203 @@ function readRawCsvRows(datasetId: DatasetId): RawCsvRow[] {
         exists: fs.existsSync(fullPath),
       };
     });
+}
+
+function sanitizeSlug(raw: string): string {
+  return raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 32);
+}
+
+function sanitizeClassName(raw: string): string {
+  return raw
+    .trim()
+    .replace(/[,\r\n/\\]+/g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 32);
+}
+
+function sanitizeWavFileName(raw: string, fallbackIndex: number): string {
+  const base = path
+    .basename(raw.trim())
+    .replace(/[,\r\n/\\]+/g, '_')
+    .replace(/[^a-zA-Z0-9._-]/g, '_');
+  const withoutExt = base.replace(/\.[^.]+$/, '') || `sample_${fallbackIndex}`;
+  return `${withoutExt.slice(0, 48)}.wav`;
+}
+
+export function importCustomDataset(params: {
+  name: string;
+  description?: string;
+  samples: CustomDatasetImportSample[];
+}): { dataset: DatasetCatalogEntry; overview: ReturnType<typeof getDatasetOverview> } {
+  const trimmedName = params.name.trim();
+  if (trimmedName.length < 2) {
+    throw new Error('Dataset name must be at least 2 characters long.');
+  }
+  if (!Array.isArray(params.samples) || params.samples.length < 4) {
+    throw new Error('Upload at least 4 valid audio clips to create a dataset.');
+  }
+  if (params.samples.length > 150) {
+    throw new Error('Custom datasets support up to 150 audio clips per import.');
+  }
+
+  let slug = sanitizeSlug(trimmedName) || 'dataset';
+  let datasetId = `custom_${slug}`;
+  if (isValidDatasetId(datasetId)) {
+    datasetId = `custom_${slug}_${String(Date.now()).slice(-4)}`;
+  }
+
+  // Validate & decode every audio sample before touching disk
+  const validated: Array<{
+    fileName: string;
+    className: string;
+    requestedFold?: number;
+    buffer: Buffer;
+  }> = [];
+  const usedNames = new Set<string>();
+  const classSet = new Set<string>();
+
+  for (let i = 0; i < params.samples.length; i++) {
+    const s = params.samples[i];
+    const cleanClass = sanitizeClassName(s.className ?? '');
+    if (!cleanClass) {
+      throw new Error(`Sample #${i + 1} is missing a valid class label.`);
+    }
+    const stripped = (s.wavBase64 ?? '').includes(',')
+      ? s.wavBase64.split(',')[1]
+      : (s.wavBase64 ?? '');
+    const buffer = Buffer.from(stripped, 'base64');
+    if (buffer.length === 0) {
+      throw new Error(`Sample "${s.fileName}" contains empty audio data.`);
+    }
+    // Strict WAV verification via existing DSP parser
+    decodeAndExtractWav(buffer);
+
+    let safeFile = sanitizeWavFileName(s.fileName || `sample_${i + 1}.wav`, i + 1);
+    if (usedNames.has(safeFile.toLowerCase())) {
+      const stem = safeFile.replace(/\.wav$/i, '');
+      safeFile = `${stem}_${i + 1}.wav`;
+    }
+    usedNames.add(safeFile.toLowerCase());
+    classSet.add(cleanClass);
+
+    validated.push({
+      fileName: safeFile,
+      className: cleanClass,
+      requestedFold: typeof s.fold === 'number' && s.fold >= 1 && s.fold <= 5 ? Math.round(s.fold) : undefined,
+      buffer,
+    });
+  }
+
+  if (classSet.size < 2) {
+    throw new Error('Assign at least 2 distinct class labels to train a classifier.');
+  }
+
+  const classesSorted = Array.from(classSet).sort();
+  const classToId = new Map<string, number>();
+  classesSorted.forEach((c, idx) => classToId.set(c, idx));
+
+  // Stratified fold assignment for any sample without an explicit fold
+  const perClassCounter = new Map<string, number>();
+  const csvLines = ['slice_file_name,fsID,salience,fold,classID,class'];
+  const datasetAudioRoot = path.join(CUSTOM_AUDIO_DIR, datasetId);
+  fs.mkdirSync(datasetAudioRoot, { recursive: true });
+
+  for (let i = 0; i < validated.length; i++) {
+    const item = validated[i];
+    const seen = perClassCounter.get(item.className) ?? 0;
+    perClassCounter.set(item.className, seen + 1);
+    const fold = item.requestedFold ?? ((seen % 5) + 1);
+    const foldDir = path.join(datasetAudioRoot, `fold${fold}`);
+    fs.mkdirSync(foldDir, { recursive: true });
+    fs.writeFileSync(path.join(foldDir, item.fileName), item.buffer);
+
+    const fsId = String(900000 + i + 1);
+    const classId = classToId.get(item.className) ?? 0;
+    csvLines.push(`${item.fileName},${fsId},1,${fold},${classId},${item.className}`);
+  }
+
+  const csvName = `${datasetId}.csv`;
+  const csvPath = path.join(DATASET_DIR, csvName);
+  fs.writeFileSync(csvPath, csvLines.join('\n') + '\n', 'utf-8');
+
+  const entry: DatasetCatalogEntry = {
+    id: datasetId,
+    name: trimmedName.slice(0, 60),
+    description: (params.description ?? '').trim().slice(0, 160) || `Custom audio dataset (${validated.length} clips, ${classesSorted.length} classes)`,
+    csvName,
+    isCustom: true,
+    totalRows: validated.length,
+    classCount: classesSorted.length,
+    createdAt: new Date().toISOString(),
+  };
+
+  customDatasets.push(entry);
+  persistCustomDatasets();
+  qualityCache.delete(datasetId);
+  modelCache.delete(datasetId);
+
+  recordActivity(
+    'dataset',
+    datasetId,
+    `Imported custom dataset "${entry.name}"`,
+    `${validated.length} WAV clips · ${classesSorted.length} classes · generated ${csvName}`
+  );
+
+  const overview = getDatasetOverview(datasetId);
+  return { dataset: entry, overview };
+}
+
+export function deleteCustomDataset(datasetId: DatasetId): boolean {
+  if (datasetId === 'datasetM2' || datasetId === 'dataset') {
+    throw new Error('Built-in datasets cannot be deleted.');
+  }
+  const idx = customDatasets.findIndex((d) => d.id === datasetId);
+  if (idx < 0) return false;
+
+  const entry = customDatasets[idx];
+  customDatasets.splice(idx, 1);
+  persistCustomDatasets();
+
+  qualityCache.delete(datasetId);
+  modelCache.delete(datasetId);
+
+  // Clean up generated CSV, audio directory, and persisted model file safely
+  try {
+    const csvPath = path.join(DATASET_DIR, entry.csvName);
+    if (fs.existsSync(csvPath)) fs.unlinkSync(csvPath);
+  } catch {
+    // Ignore cleanup errors
+  }
+  try {
+    const audioDir = path.resolve(CUSTOM_AUDIO_DIR, datasetId);
+    if (audioDir.startsWith(CUSTOM_AUDIO_DIR + path.sep) && fs.existsSync(audioDir)) {
+      fs.rmSync(audioDir, { recursive: true, force: true });
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+  try {
+    const modelFile = getPersistedModelPath(datasetId);
+    if (fs.existsSync(modelFile)) fs.unlinkSync(modelFile);
+  } catch {
+    // Ignore cleanup errors
+  }
+
+  // Clear cached audio buffers belonging to the deleted dataset
+  const prefix = path.resolve(CUSTOM_AUDIO_DIR, datasetId) + path.sep;
+  for (const key of audioCache.keys()) {
+    if (key.startsWith(prefix)) {
+      audioCache.delete(key);
+    }
+  }
+
+  recordActivity('dataset', 'datasetM2', `Deleted custom dataset "${entry.name}"`, `Removed ${entry.csvName} and audio files`);
+  return true;
 }
 
 function computeVectorNorm(vec: number[]): number {
@@ -515,7 +822,7 @@ function saveExperimentInternal(
     id: nextId('exp'),
     name:
       customName?.trim() ||
-      `${summary.datasetId === 'datasetM2' ? 'Touch Gestures' : 'App Categories'} · ${summary.architectureName} (${splitTag})`,
+      `${getDatasetLabel(summary.datasetId)} · ${summary.architectureName} (${splitTag})`,
     createdAt: new Date().toISOString(),
     datasetId: summary.datasetId,
     stoppedEarly,
@@ -563,7 +870,7 @@ export function getOrTrainModel(datasetId: DatasetId): TrainedMlpModel {
     saveExperimentInternal(
       summary,
       false,
-      `${datasetId === 'datasetM2' ? 'Touch Gestures' : 'App Categories'} · Baseline MLP (dedup 80/20)`
+      `${getDatasetLabel(datasetId)} · Baseline MLP (dedup 80/20)`
     );
     recordActivity(
       'training',
@@ -621,7 +928,7 @@ export function resetModelToBaseline(datasetId: DatasetId): {
   const experiment = saveExperimentInternal(
     summary,
     false,
-    `${datasetId === 'datasetM2' ? 'Touch Gestures' : 'App Categories'} · Reset Baseline MLP`
+    `${getDatasetLabel(datasetId)} · Reset Baseline MLP`
   );
   recordActivity(
     'training',
@@ -862,7 +1169,7 @@ export function getDatasetOverview(datasetId: DatasetId): {
 
   return {
     datasetId,
-    csvName: datasetId === 'datasetM2' ? 'datasetM2.csv' : 'dataset.csv',
+    csvName: getDatasetCsvName(datasetId),
     totalRows: quality.totalRows,
     validFiles: quality.validFiles,
     missingFiles: quality.missingFiles.length,

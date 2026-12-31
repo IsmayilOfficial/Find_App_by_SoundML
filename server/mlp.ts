@@ -1,4 +1,4 @@
-export type DatasetId = 'datasetM2' | 'dataset';
+export type DatasetId = string;
 export type ModelArchitectureId = 'basic_mlp' | 'compact_mlp' | 'deep_mlp';
 export type SplitStrategy = 'deduplicated_80_20' | 'kfold_cv' | 'random_80_20';
 

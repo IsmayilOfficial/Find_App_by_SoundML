@@ -1,7 +1,53 @@
-export type DatasetId = 'datasetM2' | 'dataset';
+export type DatasetId = string;
 export type ModelArchitectureId = 'basic_mlp' | 'compact_mlp' | 'deep_mlp';
 export type SplitStrategy = 'deduplicated_80_20' | 'kfold_cv' | 'random_80_20';
 export type NavRoute = 'dashboard' | 'studio' | 'lab' | 'explorer' | 'analyst' | 'reports';
+
+export interface DatasetCatalogEntry {
+  id: DatasetId;
+  name: string;
+  description: string;
+  csvName: string;
+  isCustom: boolean;
+  totalRows: number;
+  classCount: number;
+  createdAt: string | null;
+}
+
+export interface CustomDatasetImportSample {
+  fileName: string;
+  className: string;
+  fold?: number;
+  wavBase64: string;
+}
+
+export interface SerializedModelArtifact {
+  formatVersion: number;
+  exportedAt: string;
+  datasetId: DatasetId;
+  architectureId: ModelArchitectureId;
+  architectureName: string;
+  classes: string[];
+  inputDim: number;
+  hiddenDim: number;
+  learningRate: number;
+  batchSize: number;
+  totalParams: number;
+  featureMean: number[];
+  featureStd: number[];
+  layers: Array<{
+    inDim: number;
+    outDim: number;
+    dropout: number;
+    w: number[];
+    b: number[];
+  }>;
+  classCentroids: Array<{
+    className: string;
+    sampleCount: number;
+    meanMfcc: number[];
+  }>;
+}
 
 export interface CrossValidationFoldResult {
   fold: number;

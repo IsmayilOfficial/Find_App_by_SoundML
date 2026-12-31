@@ -10,9 +10,11 @@ import { AiAnalystView } from './views/AiAnalystView';
 import { ReportsView } from './views/ReportsView';
 import { useTheme } from './hooks/useTheme';
 import {
+  deleteCustomDatasetRequest,
   deleteExperimentRequest,
   fetchActivityFeed,
   fetchDatasetOverview,
+  fetchDatasets,
   fetchDiagnosticReport,
   fetchExperiments,
   fetchPredictionHistory,
@@ -27,6 +29,7 @@ import {
 } from './services/api';
 import type {
   ActivityEvent,
+  DatasetCatalogEntry,
   DatasetId,
   DatasetOverview,
   DiagnosticReport,
@@ -72,6 +75,7 @@ export function App() {
   const [commandOpen, setCommandOpen] = useState(false);
 
   const [datasetId, setDatasetId] = useState<DatasetId>('datasetM2');
+  const [datasets, setDatasets] = useState<DatasetCatalogEntry[]>([]);
   const [overview, setOverview] = useState<DatasetOverview | null>(null);
   const [testFiles, setTestFiles] = useState<TestFileEntry[]>([]);
   const [experiments, setExperiments] = useState<ExperimentRecord[]>([]);
@@ -107,6 +111,19 @@ export function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
+
+  const refreshDatasetCatalog = useCallback(async () => {
+    try {
+      const res = await fetchDatasets();
+      setDatasets(res.datasets);
+    } catch {
+      // Ignore transient catalog fetch error
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshDatasetCatalog();
+  }, [refreshDatasetCatalog]);
 
   const refreshSharedFeeds = useCallback(async (ds: DatasetId) => {
     try {
@@ -364,6 +381,35 @@ export function App() {
     }
   };
 
+  const handleDatasetImported = (ds: DatasetCatalogEntry) => {
+    void refreshDatasetCatalog();
+    setTrainingJob(null);
+    setDatasetId(ds.id);
+  };
+
+  const handleDeleteCustomDataset = async (id: DatasetId) => {
+    try {
+      await deleteCustomDatasetRequest(id);
+      await refreshDatasetCatalog();
+      setTrainingJob(null);
+      setDatasetId('datasetM2');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to delete custom dataset');
+    }
+  };
+
+  const activeDatasetLabel =
+    datasets.find((d) => d.id === datasetId)?.name ??
+    (datasetId === 'datasetM2'
+      ? 'Touch Gestures'
+      : datasetId === 'dataset'
+        ? 'App Categories'
+        : datasetId);
+
+  const modelVersionKey = overview
+    ? `${overview.model.datasetId}-${overview.model.epochsTrained}-${overview.model.testAccuracy}-${overview.model.durationMs}`
+    : '';
+
   return (
     <div className="min-h-screen flex bg-slate-50 text-slate-900 dark:bg-[#0B0D12] dark:text-slate-100">
       <Sidebar
@@ -382,6 +428,7 @@ export function App() {
         <TopBar
           activeRoute={activeRoute}
           datasetId={datasetId}
+          datasets={datasets}
           onDatasetChange={(id) => {
             setTrainingJob(null);
             setDatasetId(id);
@@ -420,6 +467,8 @@ export function App() {
               {activeRoute === 'studio' && (
                 <AudioStudioView
                   datasetId={datasetId}
+                  datasetLabel={activeDatasetLabel}
+                  modelVersionKey={modelVersionKey}
                   testFiles={testFiles}
                   activeSample={activeSample}
                   activePrediction={activePrediction}
@@ -447,10 +496,13 @@ export function App() {
               {activeRoute === 'explorer' && (
                 <DatasetExplorerView
                   overview={overview}
+                  datasets={datasets}
                   onInspectInStudio={(relPath) => {
                     setActiveRoute('studio');
                     void handlePredictFile(relPath);
                   }}
+                  onDatasetImported={handleDatasetImported}
+                  onDeleteCustomDataset={(id) => void handleDeleteCustomDataset(id)}
                 />
               )}
 
@@ -468,6 +520,7 @@ export function App() {
               {activeRoute === 'reports' && (
                 <ReportsView
                   overview={overview}
+                  datasetLabel={activeDatasetLabel}
                   experiments={experiments}
                   predictionHistory={predictionHistory}
                   diagnostic={diagnostic}
@@ -488,6 +541,7 @@ export function App() {
           setDatasetId(id);
         }}
         onInspectAndPredict={(relPath) => void handlePredictFile(relPath)}
+        datasets={datasets}
         testFiles={testFiles}
         rows={overview?.rows ?? []}
       />

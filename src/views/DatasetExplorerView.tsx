@@ -3,15 +3,21 @@ import {
   AlertTriangle,
   Download,
   ExternalLink,
+  FolderPlus,
   Search,
+  Trash2,
   Volume2,
 } from 'lucide-react';
-import type { CsvRow, DatasetOverview } from '../types';
+import type { CsvRow, DatasetCatalogEntry, DatasetId, DatasetOverview } from '../types';
 import { ClassDistributionBars } from '../components/charts/TrainingCharts';
+import { DatasetImportWizard } from '../components/explorer/DatasetImportWizard';
 
 interface DatasetExplorerViewProps {
   overview: DatasetOverview;
+  datasets: DatasetCatalogEntry[];
   onInspectInStudio: (relativePath: string) => void;
+  onDatasetImported: (dataset: DatasetCatalogEntry) => void;
+  onDeleteCustomDataset: (id: DatasetId) => void;
 }
 
 type QualityFilter = 'all' | 'valid' | 'missing' | 'duplicates' | 'outliers';
@@ -19,9 +25,13 @@ type SortField = 'rowIndex' | 'sliceFileName' | 'className' | 'fold' | 'duration
 
 export function DatasetExplorerView({
   overview,
+  datasets,
   onInspectInStudio,
+  onDatasetImported,
+  onDeleteCustomDataset,
 }: DatasetExplorerViewProps) {
   const { quality, rows } = overview;
+  const activeDatasetMeta = datasets.find((d) => d.id === overview.datasetId);
 
   const [search, setSearch] = useState('');
   const [classFilter, setClassFilter] = useState('all');
@@ -31,6 +41,7 @@ export function DatasetExplorerView({
   const [sortAsc, setSortAsc] = useState(true);
   const [page, setPage] = useState(1);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
+  const [wizardOpen, setWizardOpen] = useState(false);
   const pageSize = 18;
 
   const uniqueClasses = useMemo(
@@ -113,8 +124,21 @@ export function DatasetExplorerView({
                 {overview.csvName} · Avg duration {quality.avgDurationSeconds.toFixed(2)}s
               </p>
             </div>
-            <div className="font-display text-2xl font-bold tabular-nums text-violet-600 dark:text-violet-400">
-              {quality.healthScore}/100
+            <div className="flex items-center gap-2.5">
+              {activeDatasetMeta?.isCustom && (
+                <button
+                  type="button"
+                  data-testid="delete-custom-dataset-btn"
+                  onClick={() => onDeleteCustomDataset(overview.datasetId)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-red-500/30 bg-red-500/10 px-2.5 py-1 text-[11px] font-medium text-red-600 dark:text-red-400 hover:bg-red-500/20"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  <span>Delete</span>
+                </button>
+              )}
+              <div className="font-display text-2xl font-bold tabular-nums text-violet-600 dark:text-violet-400">
+                {quality.healthScore}/100
+              </div>
             </div>
           </div>
 
@@ -276,8 +300,17 @@ export function DatasetExplorerView({
             </select>
           </div>
 
-          {/* Export Filtered CSV / JSON */}
-          <div className="flex items-center gap-2 shrink-0">
+          {/* Import & Export Filtered CSV / JSON */}
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <button
+              type="button"
+              data-testid="open-import-wizard-btn"
+              onClick={() => setWizardOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-violet-500"
+            >
+              <FolderPlus className="h-3.5 w-3.5" />
+              <span>Import New Dataset</span>
+            </button>
             <a
               href={buildExportUrl('csv')}
               download
@@ -443,6 +476,15 @@ export function DatasetExplorerView({
           </div>
         </div>
       </section>
+
+      <DatasetImportWizard
+        open={wizardOpen}
+        onClose={() => setWizardOpen(false)}
+        onImported={(ds) => {
+          setWizardOpen(false);
+          onDatasetImported(ds);
+        }}
+      />
     </div>
   );
 }

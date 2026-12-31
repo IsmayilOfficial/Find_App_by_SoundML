@@ -1,11 +1,12 @@
 import React from 'react';
 import { Menu, Moon, Search, Sun } from 'lucide-react';
-import type { DatasetId, NavRoute } from '../../types';
+import type { DatasetCatalogEntry, DatasetId, NavRoute } from '../../types';
 import type { ThemeMode } from '../../hooks/useTheme';
 
 interface TopBarProps {
   activeRoute: NavRoute;
   datasetId: DatasetId;
+  datasets: DatasetCatalogEntry[];
   onDatasetChange: (id: DatasetId) => void;
   onOpenMobileMenu: () => void;
   onOpenCommandPalette: () => void;
@@ -25,6 +26,7 @@ const ROUTE_TITLES: Record<NavRoute, { title: string; subtitle: string }> = {
 export function TopBar({
   activeRoute,
   datasetId,
+  datasets,
   onDatasetChange,
   onOpenMobileMenu,
   onOpenCommandPalette,
@@ -32,6 +34,7 @@ export function TopBar({
   onToggleTheme,
 }: TopBarProps) {
   const meta = ROUTE_TITLES[activeRoute];
+  const customDatasets = datasets.filter((d) => d.isCustom);
 
   return (
     <header className="no-print sticky top-0 z-30 h-15 border-b border-slate-200 dark:border-white/[0.08] bg-white/90 dark:bg-[#0B0D12]/90 backdrop-blur-md">
@@ -103,6 +106,29 @@ export function TopBar({
               <span className="hidden sm:inline">App Categories</span>
             </button>
           </div>
+
+          {customDatasets.length > 0 && (
+            <select
+              aria-label="Custom dataset selector"
+              data-testid="custom-dataset-select"
+              value={customDatasets.some((d) => d.id === datasetId) ? datasetId : ''}
+              onChange={(e) => {
+                if (e.target.value) onDatasetChange(e.target.value);
+              }}
+              className={`rounded-lg border px-2 py-1.5 text-[11px] sm:text-xs font-medium max-w-[160px] transition-colors ${
+                customDatasets.some((d) => d.id === datasetId)
+                  ? 'border-emerald-500/60 bg-emerald-600/15 text-emerald-700 dark:text-emerald-300'
+                  : 'border-slate-200 dark:border-white/[0.09] bg-slate-50 dark:bg-[#131720] text-slate-600 dark:text-slate-300'
+              }`}
+            >
+              <option value="">Custom ({customDatasets.length})</option>
+              {customDatasets.map((cd) => (
+                <option key={cd.id} value={cd.id}>
+                  {cd.name}
+                </option>
+              ))}
+            </select>
+          )}
 
           <button
             type="button"

@@ -30,9 +30,12 @@ import { WaveformZoomChart } from '../components/charts/WaveformZoomChart';
 import { SpectrogramCanvas } from '../components/charts/SpectrogramCanvas';
 import { MfccHeatmapCanvas } from '../components/charts/MfccHeatmapCanvas';
 import { MfccCentroidOverlayChart, MfccMeanBarChart } from '../components/charts/TrainingCharts';
+import { LiveStreamClassifier } from '../components/studio/LiveStreamClassifier';
 
 interface AudioStudioViewProps {
   datasetId: DatasetId;
+  datasetLabel?: string;
+  modelVersionKey?: string;
   testFiles: TestFileEntry[];
   activeSample: InspectedSample | null;
   activePrediction: PredictionResult | null;
@@ -51,6 +54,8 @@ interface AudioStudioViewProps {
 
 export function AudioStudioView({
   datasetId,
+  datasetLabel,
+  modelVersionKey,
   testFiles,
   activeSample,
   activePrediction,
@@ -276,7 +281,14 @@ export function AudioStudioView({
                 Audio Input & Capture
               </h2>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Target model: {datasetId === 'datasetM2' ? 'Touch Gestures MLP' : 'App Categories MLP'}
+                Target model:{' '}
+                {datasetLabel
+                  ? `${datasetLabel} MLP`
+                  : datasetId === 'datasetM2'
+                    ? 'Touch Gestures MLP'
+                    : datasetId === 'dataset'
+                      ? 'App Categories MLP'
+                      : `${datasetId} MLP`}
               </p>
             </div>
             <button
@@ -525,6 +537,21 @@ export function AudioStudioView({
           )}
         </div>
       </section>
+
+      {/* Real-Time Live Audio Stream Classifier */}
+      <LiveStreamClassifier
+        datasetId={datasetId}
+        datasetLabel={
+          datasetLabel ??
+          (datasetId === 'datasetM2'
+            ? 'Touch Gestures'
+            : datasetId === 'dataset'
+              ? 'App Categories'
+              : datasetId)
+        }
+        modelVersionKey={modelVersionKey ?? ''}
+        onSaveSnapshotToStudio={onPredictWavBase64}
+      />
 
       {/* Deep DSP Visualizations */}
       {activeSample && (

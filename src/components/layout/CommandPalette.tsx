@@ -9,7 +9,7 @@ import {
   Sparkles,
   Waves,
 } from 'lucide-react';
-import type { CsvRow, DatasetId, NavRoute, TestFileEntry } from '../../types';
+import type { CsvRow, DatasetCatalogEntry, DatasetId, NavRoute, TestFileEntry } from '../../types';
 
 interface CommandPaletteProps {
   open: boolean;
@@ -17,6 +17,7 @@ interface CommandPaletteProps {
   onNavigate: (route: NavRoute) => void;
   onDatasetChange: (id: DatasetId) => void;
   onInspectAndPredict: (relativePath: string) => void;
+  datasets?: DatasetCatalogEntry[];
   testFiles: TestFileEntry[];
   rows: CsvRow[];
 }
@@ -36,6 +37,7 @@ export function CommandPalette({
   onNavigate,
   onDatasetChange,
   onInspectAndPredict,
+  datasets = [],
   testFiles,
   rows,
 }: CommandPaletteProps) {
@@ -141,6 +143,19 @@ export function CommandPalette({
           onClose();
         },
       },
+      ...datasets
+        .filter((d) => d.isCustom)
+        .map((cd) => ({
+          id: `ds-custom-${cd.id}`,
+          label: `Switch to ${cd.name}`,
+          category: 'Custom Dataset',
+          hint: `${cd.classCount} classes · ${cd.totalRows} rows`,
+          icon: Database,
+          action: () => {
+            onDatasetChange(cd.id);
+            onClose();
+          },
+        })),
     ];
 
     const clipItems: PaletteItem[] = testFiles.slice(0, 12).map((tf) => ({
@@ -188,7 +203,7 @@ export function CommandPalette({
         item.category.toLowerCase().includes(q) ||
         item.hint.toLowerCase().includes(q)
     );
-  }, [onClose, onDatasetChange, onInspectAndPredict, onNavigate, query, rows, testFiles]);
+  }, [datasets, onClose, onDatasetChange, onInspectAndPredict, onNavigate, query, rows, testFiles]);
 
   useEffect(() => {
     setSelectedIndex(0);

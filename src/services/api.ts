@@ -2,6 +2,8 @@ import type {
   ActivityEvent,
   BatchPredictionItemInput,
   BatchPredictionResponse,
+  CustomDatasetImportSample,
+  DatasetCatalogEntry,
   DatasetId,
   DatasetOverview,
   DiagnosticReport,
@@ -11,6 +13,7 @@ import type {
   ModelSummary,
   PredictionHistoryEntry,
   PredictionResult,
+  SerializedModelArtifact,
   SplitStrategy,
   TestFileEntry,
   TrainingJobStatus,
@@ -35,8 +38,34 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+export function fetchDatasets(): Promise<{ datasets: DatasetCatalogEntry[] }> {
+  return requestJson<{ datasets: DatasetCatalogEntry[] }>('/api/datasets');
+}
+
 export function fetchDatasetOverview(datasetId: DatasetId): Promise<DatasetOverview> {
-  return requestJson<DatasetOverview>(`/api/datasets/${datasetId}`);
+  return requestJson<DatasetOverview>(`/api/datasets/${encodeURIComponent(datasetId)}`);
+}
+
+export function importCustomDatasetRequest(params: {
+  name: string;
+  description?: string;
+  samples: CustomDatasetImportSample[];
+}): Promise<{ dataset: DatasetCatalogEntry; overview: DatasetOverview }> {
+  return requestJson('/api/datasets/import', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+}
+
+export function deleteCustomDatasetRequest(datasetId: DatasetId): Promise<{ deleted: boolean }> {
+  return requestJson(`/api/datasets/${encodeURIComponent(datasetId)}`, {
+    method: 'DELETE',
+  });
+}
+
+export function fetchModelArtifact(datasetId: DatasetId): Promise<SerializedModelArtifact> {
+  return requestJson<SerializedModelArtifact>(`/api/models/${encodeURIComponent(datasetId)}/export`);
 }
 
 export function fetchTestFiles(): Promise<{ files: TestFileEntry[] }> {

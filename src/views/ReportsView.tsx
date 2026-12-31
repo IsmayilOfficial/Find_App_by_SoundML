@@ -17,6 +17,7 @@ import { generateExperimentPdfBlob } from '../utils/pdfExport';
 
 interface ReportsViewProps {
   overview: DatasetOverview;
+  datasetLabel?: string;
   experiments: ExperimentRecord[];
   predictionHistory: PredictionHistoryEntry[];
   diagnostic: DiagnosticReport | null;
@@ -25,6 +26,7 @@ interface ReportsViewProps {
 
 export function ReportsView({
   overview,
+  datasetLabel,
   experiments,
   predictionHistory,
   diagnostic,
@@ -48,15 +50,22 @@ export function ReportsView({
   const expB = experiments.find((e) => e.id === expBId) ?? experiments[1] ?? expA;
 
   const handleExportPdf = () => {
-    const datasetLabel =
-      overview.datasetId === 'datasetM2' ? 'Touch Gestures (datasetM2)' : 'App Categories (dataset)';
+    const resolvedLabel =
+      datasetLabel ??
+      (overview.datasetId === 'datasetM2'
+        ? 'Touch Gestures (datasetM2)'
+        : overview.datasetId === 'dataset'
+          ? 'App Categories (dataset)'
+          : overview.datasetId);
     const blob = generateExperimentPdfBlob({
-      datasetLabel,
+      datasetLabel: resolvedLabel,
       model: overview.model,
+      quality: overview.quality,
       diagnostic,
       experiments,
+      predictionHistory,
     });
-    downloadBlobFile(blob, `${overview.datasetId}_experiment_report.pdf`);
+    downloadBlobFile(blob, `${overview.datasetId}_executive_report.pdf`);
   };
 
   const handleExportPredictionsCsv = () => {

@@ -3,14 +3,18 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {
   buildDiagnosticAnalysis,
+  deleteCustomDataset,
   deleteExperiment,
   exportFilteredDataset,
   exportTrainedModelJson,
   getDatasetOverview,
   getDatasetQuality,
   getTrainingJobStatus,
+  importCustomDataset,
   inspectAudio,
+  isValidDatasetId,
   listActivityFeed,
+  listAvailableDatasets,
   listExperiments,
   listPredictionHistory,
   listStandaloneTestFiles,
@@ -32,7 +36,10 @@ const HOST = '0.0.0.0';
 const isProd = process.env.NODE_ENV === 'production';
 
 function parseDatasetId(raw: unknown): DatasetId {
-  return raw === 'dataset' ? 'dataset' : 'datasetM2';
+  if (typeof raw === 'string' && isValidDatasetId(raw)) {
+    return raw;
+  }
+  return 'datasetM2';
 }
 
 function parseArchitectureId(raw: unknown): ModelArchitectureId {
@@ -54,10 +61,42 @@ function parseCvFolds(raw: unknown): number | undefined {
 
 async function startServer() {
   const app = express();
-  app.use(express.json({ limit: '30mb' }));
+  app.use(express.json({ limit: '60mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({ status: 'ok' });
+  });
+
+  app.get('/api/datasets', (_req, res) => {
+    try {
+      res.json({ datasets: listAvailableDatasets() });
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to list datasets' });
+    }
+  });
+
+  app.post('/api/datasets/import', (req, res) => {
+    try {
+      const name = typeof req.body?.name === 'string' ? req.body.name : '';
+      const description = typeof req.body?.description === 'string' ? req.body.description : undefined;
+      const samples = Array.isArray(req.body?.samples) ? req.body.samples : [];
+      const result = importCustomDataset({ name, description, samples });
+      res.status(201).json(result);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Dataset import failed' });
+    }
+  });
+
+  app.delete('/api/datasets/:datasetId', (req, res) => {
+    try {
+      const removed = deleteCustomDataset(req.params.datasetId);
+      if (!removed) {
+        return res.status(404).json({ error: 'Custom dataset not found' });
+      }
+      res.json({ deleted: true });
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to delete dataset' });
+    }
   });
 
   app.get('/api/datasets/:datasetId', (req, res) => {
