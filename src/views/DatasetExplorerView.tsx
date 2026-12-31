@@ -1,16 +1,27 @@
 import React, { useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  Ban,
   Download,
   ExternalLink,
   FolderPlus,
+  PlusCircle,
+  RefreshCw,
+  RotateCcw,
   Search,
   Trash2,
   Volume2,
 } from 'lucide-react';
 import type { CsvRow, DatasetCatalogEntry, DatasetId, DatasetOverview } from '../types';
+import {
+  excludeAllOutliersRequest,
+  relabelDatasetRowRequest,
+  resetDatasetCurationRequest,
+  setRowExcludedRequest,
+} from '../services/api';
 import { ClassDistributionBars } from '../components/charts/TrainingCharts';
 import { DatasetImportWizard } from '../components/explorer/DatasetImportWizard';
+import { AppendClipModal } from '../components/explorer/AppendClipModal';
 
 interface DatasetExplorerViewProps {
   overview: DatasetOverview;
@@ -18,9 +29,11 @@ interface DatasetExplorerViewProps {
   onInspectInStudio: (relativePath: string) => void;
   onDatasetImported: (dataset: DatasetCatalogEntry) => void;
   onDeleteCustomDataset: (id: DatasetId) => void;
+  onDatasetCurated: () => void;
+  onRetrainNow: () => void;
 }
 
-type QualityFilter = 'all' | 'valid' | 'missing' | 'duplicates' | 'outliers';
+type QualityFilter = 'all' | 'valid' | 'missing' | 'duplicates' | 'outliers' | 'excluded' | 'curated';
 type SortField = 'rowIndex' | 'sliceFileName' | 'className' | 'fold' | 'durationSeconds';
 
 export function DatasetExplorerView({
@@ -29,9 +42,12 @@ export function DatasetExplorerView({
   onInspectInStudio,
   onDatasetImported,
   onDeleteCustomDataset,
+  onDatasetCurated,
+  onRetrainNow,
 }: DatasetExplorerViewProps) {
-  const { quality, rows } = overview;
+  const { quality, rows, curationSummary } = overview;
   const activeDatasetMeta = datasets.find((d) => d.id === overview.datasetId);
+  const datasetLabel = activeDatasetMeta?.name ?? overview.datasetId;
 
   const [search, setSearch] = useState('');
   const [classFilter, setClassFilter] = useState('all');
@@ -42,6 +58,9 @@ export function DatasetExplorerView({
   const [page, setPage] = useState(1);
   const [previewPath, setPreviewPath] = useState<string | null>(null);
   const [wizardOpen, setWizardOpen] = useState(false);
+  const [appendOpen, setAppendOpen] = useState(false);
+  const [curationBusy, setCurationBusy] = useState(false);
+  const [curationError, setCurationError] = useState<string | null>(null);
   const pageSize = 18;
 
   const uniqueClasses = useMemo(
@@ -62,6 +81,8 @@ export function DatasetExplorerView({
       if (qualityFilter === 'missing' && r.exists) return false;
       if (qualityFilter === 'duplicates' && !r.isDuplicate) return false;
       if (qualityFilter === 'outliers' && !r.isOutlier) return false;
+      if (qualityFilter === 'excluded' && !r.isExcluded) return false;
+      if (qualityFilter === 'curated' && !r.isRelabeled && !r.isExcluded && !r.isAppended) return false;
       if (
         q &&
         !r.sliceFileName.toLowerCase().includes(q) &&
@@ -110,8 +131,99 @@ export function DatasetExplorerView({
     setPage(1);
   };
 
+  const handleRelabel = async (row: CsvRow, newClass: string) => {
+    if (!row.exists || newClass === row.className) return;
+    setCurationBusy(true);
+    setCurationError(null);
+    try {
+      await relabelDatasetRowRequest(overview.datasetId, row.relativePath, newClass);
+      onDatasetCurated();
+    } catch (err) {
+      setCurationError(err instanceof Error ? err.message : 'Failed to relabel clip');
+    } finally {
+      setCurationBusy(false);
+    }
+  };
+
+  const handleToggleExclude = async (row: CsvRow) => {
+    setCurationBusy(true);
+    setCurationError(null);
+    try {
+      await setRowExcludedRequest(overview.datasetId, row.relativePath, !row.isExcluded);
+      onDatasetCurated();
+    } catch (err) {
+      setCurationError(err instanceof Error ? err.message : 'Failed to update clip exclusion');
+    } finally {
+      setCurationBusy(false);
+    }
+  };
+
+  const handleExcludeOutliers = async () => {
+    setCurationBusy(true);
+    setCurationError(null);
+    try {
+      await excludeAllOutliersRequest(overview.datasetId);
+      onDatasetCurated();
+    } catch (err) {
+      setCurationError(err instanceof Error ? err.message : 'Failed to exclude outliers');
+    } finally {
+      setCurationBusy(false);
+    }
+  };
+
+  const handleResetCuration = async () => {
+    setCurationBusy(true);
+    setCurationError(null);
+    try {
+      await resetDatasetCurationRequest(overview.datasetId);
+      onDatasetCurated();
+    } catch (err) {
+      setCurationError(err instanceof Error ? err.message : 'Failed to reset curation overrides');
+    } finally {
+      setCurationBusy(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
+      {curationSummary?.hasChanges && (
+        <div
+          data-testid="curation-status-banner"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs"
+        >
+          <div className="text-amber-800 dark:text-amber-200">
+            <strong>Active Curation Overlay:</strong>{' '}
+            {curationSummary.relabeledCount} relabeled · {curationSummary.excludedCount} excluded ·{' '}
+            {curationSummary.appendedCount} appended
+            {curationSummary.retrainRecommended && ' — Retrain recommended to apply changes to model weights.'}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={curationBusy}
+              onClick={() => void handleResetCuration()}
+              className="inline-flex items-center gap-1 rounded-lg border border-amber-500/30 px-2.5 py-1 text-[11px] font-medium text-amber-800 dark:text-amber-200 hover:bg-amber-500/20 disabled:opacity-50"
+            >
+              <RotateCcw className="h-3 w-3" />
+              <span>Reset Overrides</span>
+            </button>
+            <button
+              type="button"
+              onClick={onRetrainNow}
+              className="inline-flex items-center gap-1 rounded-lg bg-violet-600 px-3 py-1 text-[11px] font-semibold text-white hover:bg-violet-500"
+            >
+              <RefreshCw className="h-3 w-3" />
+              <span>Retrain in ML Lab</span>
+            </button>
+          </div>
+        </div>
+      )}
+
+      {curationError && (
+        <div className="rounded-xl border border-red-500/30 bg-red-500/10 px-4 py-2.5 text-xs text-red-700 dark:text-red-300">
+          {curationError}
+        </div>
+      )}
       {/* Dataset Quality Audit Overview */}
       <section className="grid grid-cols-1 lg:grid-cols-12 gap-5">
         <div className="lg:col-span-5 rounded-xl border border-slate-200 dark:border-white/[0.08] bg-white dark:bg-[#12151C] p-5 space-y-4">
@@ -297,11 +409,34 @@ export function DatasetExplorerView({
               <option value="missing">Missing Files</option>
               <option value="duplicates">Duplicates</option>
               <option value="outliers">Outliers</option>
+              <option value="excluded">Excluded Clips</option>
+              <option value="curated">Curated (Relabeled / Appended)</option>
             </select>
           </div>
 
-          {/* Import & Export Filtered CSV / JSON */}
+          {/* Curate, Append, Import & Export */}
           <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {quality.outliers.length > 0 && (
+              <button
+                type="button"
+                data-testid="exclude-outliers-btn"
+                disabled={curationBusy}
+                onClick={() => void handleExcludeOutliers()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/30 bg-amber-500/10 px-2.5 py-1.5 text-xs font-medium text-amber-700 dark:text-amber-300 hover:bg-amber-500/20 disabled:opacity-50"
+              >
+                <Ban className="h-3.5 w-3.5" />
+                <span>Exclude Outliers</span>
+              </button>
+            )}
+            <button
+              type="button"
+              data-testid="open-append-clip-btn"
+              onClick={() => setAppendOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-500/30 bg-blue-500/10 px-3 py-1.5 text-xs font-semibold text-blue-700 dark:text-blue-300 hover:bg-blue-500/20"
+            >
+              <PlusCircle className="h-3.5 w-3.5" />
+              <span>Append Clip</span>
+            </button>
             <button
               type="button"
               data-testid="open-import-wizard-btn"
@@ -383,14 +518,36 @@ export function DatasetExplorerView({
               {paginatedRows.map((row) => (
                 <tr
                   key={`${row.rowIndex}-${row.sliceFileName}`}
-                  className="hover:bg-slate-50 dark:hover:bg-white/[0.02]"
+                  className={`hover:bg-slate-50 dark:hover:bg-white/[0.02] ${
+                    row.isExcluded ? 'opacity-55' : ''
+                  }`}
                 >
                   <td className="py-2 pr-3 font-mono tabular-nums text-slate-400">{row.rowIndex}</td>
                   <td className="py-2 px-3 font-mono text-slate-800 dark:text-slate-200">
                     {row.sliceFileName}
                   </td>
-                  <td className="py-2 px-3 font-medium text-slate-700 dark:text-slate-300">
-                    {row.className}
+                  <td className="py-2 px-3">
+                    {row.exists ? (
+                      <select
+                        aria-label={`Class label for ${row.sliceFileName}`}
+                        disabled={curationBusy}
+                        value={row.className}
+                        onChange={(e) => void handleRelabel(row, e.target.value)}
+                        className={`rounded border px-1.5 py-0.5 text-xs font-medium bg-transparent ${
+                          row.isRelabeled
+                            ? 'border-blue-500/40 text-blue-600 dark:text-blue-400'
+                            : 'border-slate-200 dark:border-white/[0.08] text-slate-700 dark:text-slate-300'
+                        }`}
+                      >
+                        {uniqueClasses.map((cls) => (
+                          <option key={cls} value={cls} className="bg-white dark:bg-[#12151C]">
+                            {cls}
+                          </option>
+                        ))}
+                      </select>
+                    ) : (
+                      <span className="font-medium text-slate-500">{row.className}</span>
+                    )}
                   </td>
                   <td className="py-2 px-3 font-mono tabular-nums text-slate-500">{row.fold}</td>
                   <td className="py-2 px-3 text-right font-mono tabular-nums text-slate-500">
@@ -402,9 +559,11 @@ export function DatasetExplorerView({
                     ) : (
                       <span className="text-slate-500 dark:text-slate-400">
                         {[
-                          'ok',
+                          row.isExcluded ? 'excluded' : 'ok',
                           row.isDuplicate ? 'duplicate' : null,
                           row.isOutlier ? 'outlier' : null,
+                          row.isRelabeled ? 'relabeled' : null,
+                          row.isAppended ? 'appended' : null,
                         ]
                           .filter(Boolean)
                           .join(' · ')}
@@ -412,7 +571,21 @@ export function DatasetExplorerView({
                     )}
                   </td>
                   <td className="py-2 pl-3 text-right">
-                    <div className="inline-flex items-center gap-2">
+                    <div className="inline-flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={!row.exists || curationBusy}
+                        onClick={() => void handleToggleExclude(row)}
+                        title={row.isExcluded ? 'Restore clip to training' : 'Exclude clip from training'}
+                        aria-label={`${row.isExcluded ? 'Restore' : 'Exclude'} ${row.sliceFileName}`}
+                        className={`rounded p-1 transition-colors disabled:opacity-30 ${
+                          row.isExcluded
+                            ? 'text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/10'
+                            : 'text-amber-600 dark:text-amber-400 hover:bg-amber-500/10'
+                        }`}
+                      >
+                        {row.isExcluded ? <RotateCcw className="h-3.5 w-3.5" /> : <Ban className="h-3.5 w-3.5" />}
+                      </button>
                       <button
                         type="button"
                         disabled={!row.exists}
@@ -484,6 +657,15 @@ export function DatasetExplorerView({
           setWizardOpen(false);
           onDatasetImported(ds);
         }}
+      />
+
+      <AppendClipModal
+        open={appendOpen}
+        datasetId={overview.datasetId}
+        datasetLabel={datasetLabel}
+        existingClasses={uniqueClasses}
+        onClose={() => setAppendOpen(false)}
+        onAppended={onDatasetCurated}
       />
     </div>
   );

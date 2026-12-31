@@ -15,11 +15,13 @@ import type {
   DatasetOverview,
   ExperimentRecord,
   ModelArchitectureId,
+  ModelSummary,
   SplitStrategy,
   TrainingJobStatus,
 } from '../types';
 import { getModelExportUrl } from '../services/api';
 import { ConfusionMatrixGrid, TrainingHistorySvgChart } from '../components/charts/TrainingCharts';
+import { GridSearchPanel } from '../components/lab/GridSearchPanel';
 
 interface MlLabViewProps {
   overview: DatasetOverview;
@@ -39,6 +41,7 @@ interface MlLabViewProps {
   onStopTraining: () => void;
   onResetModel: () => void;
   onSaveSnapshot: (name: string) => void;
+  onModelPromoted?: (model: ModelSummary) => void;
 }
 
 export function MlLabView({
@@ -49,6 +52,7 @@ export function MlLabView({
   onStopTraining,
   onResetModel,
   onSaveSnapshot,
+  onModelPromoted,
 }: MlLabViewProps) {
   const { model, architectures } = overview;
 
@@ -751,6 +755,18 @@ export function MlLabView({
           </div>
         </div>
       </section>
+
+      {/* Automated Hyperparameter Grid Search Leaderboard */}
+      <GridSearchPanel
+        datasetId={overview.datasetId}
+        architectures={architectures}
+        splitStrategy={splitStrategy}
+        cvFolds={cvFolds}
+        classWeighted={classWeighted}
+        augmentJitter={augmentJitter}
+        disabled={isRunning}
+        onPromoted={(model) => onModelPromoted?.(model)}
+      />
     </div>
   );
 }

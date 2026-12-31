@@ -4,6 +4,7 @@ import {
   BrainCircuit,
   ChevronLeft,
   ChevronRight,
+  Compass,
   Database,
   FileBarChart2,
   LayoutDashboard,
@@ -40,6 +41,7 @@ const NAV_GROUPS: Array<{
   {
     label: 'Data & Intelligence',
     items: [
+      { id: 'features', label: 'Feature Map', icon: Compass },
       { id: 'explorer', label: 'Dataset Explorer', icon: Database },
       { id: 'analyst', label: 'AI Data Analyst', icon: Sparkles },
       { id: 'reports', label: 'Reports & Runs', icon: FileBarChart2 },

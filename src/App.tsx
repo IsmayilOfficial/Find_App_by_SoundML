@@ -5,6 +5,7 @@ import { CommandPalette } from './components/layout/CommandPalette';
 import { DashboardView } from './views/DashboardView';
 import { AudioStudioView } from './views/AudioStudioView';
 import { MlLabView } from './views/MlLabView';
+import { FeatureMapView } from './views/FeatureMapView';
 import { DatasetExplorerView } from './views/DatasetExplorerView';
 import { AiAnalystView } from './views/AiAnalystView';
 import { ReportsView } from './views/ReportsView';
@@ -124,6 +125,15 @@ export function App() {
   useEffect(() => {
     void refreshDatasetCatalog();
   }, [refreshDatasetCatalog]);
+
+  const refreshOverview = useCallback(async (ds: DatasetId) => {
+    try {
+      const ov = await fetchDatasetOverview(ds);
+      setOverview(ov);
+    } catch {
+      // Ignore background refresh failure
+    }
+  }, []);
 
   const refreshSharedFeeds = useCallback(async (ds: DatasetId) => {
     try {
@@ -490,6 +500,28 @@ export function App() {
                   onStopTraining={handleStopTraining}
                   onResetModel={handleResetModel}
                   onSaveSnapshot={handleSaveSnapshot}
+                  onModelPromoted={(model) => {
+                    setOverview((prev) => (prev ? { ...prev, model } : prev));
+                    void refreshSharedFeeds(datasetId);
+                  }}
+                />
+              )}
+
+              {activeRoute === 'features' && (
+                <FeatureMapView
+                  datasetId={datasetId}
+                  datasetLabel={activeDatasetLabel}
+                  activeClipPath={lastSampleInput?.type === 'file' ? lastSampleInput.path : undefined}
+                  availableClasses={overview.model.classes}
+                  modelVersionKey={modelVersionKey}
+                  onInspectInStudio={(relPath) => {
+                    setActiveRoute('studio');
+                    void handlePredictFile(relPath);
+                  }}
+                  onDatasetCurated={() => {
+                    void refreshOverview(datasetId);
+                    void refreshSharedFeeds(datasetId);
+                  }}
                 />
               )}
 
@@ -503,6 +535,11 @@ export function App() {
                   }}
                   onDatasetImported={handleDatasetImported}
                   onDeleteCustomDataset={(id) => void handleDeleteCustomDataset(id)}
+                  onDatasetCurated={() => {
+                    void refreshOverview(datasetId);
+                    void refreshSharedFeeds(datasetId);
+                  }}
+                  onRetrainNow={() => setActiveRoute('lab')}
                 />
               )}
 

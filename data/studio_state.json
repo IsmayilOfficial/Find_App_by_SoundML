@@ -1939,6 +1939,39 @@
   ],
   "predictionHistory": [
     {
+      "id": "pred-1798747133307-7",
+      "timestamp": "2026-12-31T19:58:53.307Z",
+      "datasetId": "datasetM2",
+      "fileName": "ab12.wav",
+      "relativePath": "ab12.wav",
+      "source": "dataset",
+      "predictedClass": "swipe",
+      "confidence": 0.943311,
+      "probabilities": [
+        {
+          "className": "swipe",
+          "probability": 0.943311
+        },
+        {
+          "className": "tap",
+          "probability": 0.056115
+        },
+        {
+          "className": "double_tap",
+          "probability": 0.000561
+        },
+        {
+          "className": "zoom",
+          "probability": 0.000013
+        },
+        {
+          "className": "long_tap",
+          "probability": 0
+        }
+      ],
+      "durationSeconds": 68.67251700680272
+    },
+    {
       "id": "pred-1798743837148-6",
       "timestamp": "2026-12-31T19:03:57.148Z",
       "datasetId": "datasetM2",
@@ -2072,6 +2105,54 @@
     }
   ],
   "activityFeed": [
+    {
+      "id": "act-1798747133307-8",
+      "timestamp": "2026-12-31T19:58:53.307Z",
+      "type": "prediction",
+      "datasetId": "datasetM2",
+      "title": "Classified ab12.wav as swipe",
+      "detail": "Confidence 94.3% via dataset"
+    },
+    {
+      "id": "act-1798747124879-6",
+      "timestamp": "2026-12-31T19:58:44.879Z",
+      "type": "experiment",
+      "datasetId": "datasetM2",
+      "title": "Grid search completed (2/2)",
+      "detail": "Best: Sequential MLP (Default) lr=0.0025 bs=32 · F1 75.8%"
+    },
+    {
+      "id": "act-1798747123982-5",
+      "timestamp": "2026-12-31T19:58:43.982Z",
+      "type": "experiment",
+      "datasetId": "datasetM2",
+      "title": "Started grid search sweep (2 configs)",
+      "detail": "2 archs · 1 LRs · 1 batch sizes · 15 ep"
+    },
+    {
+      "id": "act-1798747123977-3",
+      "timestamp": "2026-12-31T19:58:43.977Z",
+      "type": "dataset",
+      "datasetId": "datasetM2",
+      "title": "Reset dataset relabels & exclusions",
+      "detail": "Restored original CSV labels and un-excluded clips (appended clips kept)"
+    },
+    {
+      "id": "act-1798747123974-2",
+      "timestamp": "2026-12-31T19:58:43.974Z",
+      "type": "dataset",
+      "datasetId": "datasetM2",
+      "title": "Excluded lt1.wav",
+      "detail": "double_tap · fold 11"
+    },
+    {
+      "id": "act-1798747123966-1",
+      "timestamp": "2026-12-31T19:58:43.966Z",
+      "type": "dataset",
+      "datasetId": "datasetM2",
+      "title": "Relabeled lt1.wav",
+      "detail": "long_tap → double_tap"
+    },
     {
       "id": "act-1798743837233-9",
       "timestamp": "2026-12-31T19:03:57.233Z",

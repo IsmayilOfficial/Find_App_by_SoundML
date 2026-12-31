@@ -29,6 +29,11 @@ import {
   type DiagnosticReport,
   type SerializedModelSummary,
 } from './analytics.ts';
+import {
+  computePca2D,
+  projectVectorToPca,
+  type PcaAxisLoading,
+} from './pca.ts';
 
 export type { DatasetId, SerializedModelSummary };
 
@@ -47,6 +52,10 @@ export interface CsvRow {
   isDuplicate: boolean;
   isOutlier: boolean;
   outlierReason: string | null;
+  originalClassName?: string;
+  isRelabeled?: boolean;
+  isExcluded?: boolean;
+  isAppended?: boolean;
 }
 
 export interface InspectedSample {
@@ -172,10 +181,115 @@ const ROOT_DIR = process.cwd();
 const DATASET_DIR = path.join(ROOT_DIR, 'dataset');
 const AUDIO_DIR = path.join(DATASET_DIR, 'audio');
 const CUSTOM_AUDIO_DIR = path.join(AUDIO_DIR, 'custom');
+const APPENDED_AUDIO_DIR = path.join(AUDIO_DIR, 'appended');
 const STATE_DIR = path.join(ROOT_DIR, 'data');
 const MODELS_DIR = path.join(STATE_DIR, 'models');
 const STATE_FILE = path.join(STATE_DIR, 'studio_state.json');
 const CUSTOM_DATASETS_FILE = path.join(STATE_DIR, 'custom_datasets.json');
+const CURATION_FILE = path.join(STATE_DIR, 'curation_state.json');
+
+export interface AppendedClipEntry {
+  sliceFileName: string;
+  relativePath: string;
+  className: string;
+  fold: number;
+  fsId: string;
+  addedAt: string;
+}
+
+export interface CurationDatasetState {
+  relabels: Record<string, string>;
+  excluded: string[];
+  appendedClips: AppendedClipEntry[];
+}
+
+export interface CurationSummary {
+  relabeledCount: number;
+  excludedCount: number;
+  appendedCount: number;
+  hasChanges: boolean;
+  retrainRecommended: boolean;
+}
+
+export interface PcaPoint {
+  rowIndex: number;
+  fileName: string;
+  relativePath: string;
+  fold: number;
+  className: string;
+  originalClassName: string;
+  predictedClass: string;
+  confidence: number;
+  isCorrect: boolean;
+  isDuplicate: boolean;
+  isOutlier: boolean;
+  isExcluded: boolean;
+  isRelabeled: boolean;
+  isAppended: boolean;
+  durationSeconds: number | null;
+  rmsEnergy: number | null;
+  pc1: number;
+  pc2: number;
+}
+
+export interface DatasetPcaReport {
+  datasetId: DatasetId;
+  totalPoints: number;
+  explainedVarianceRatio: [number, number];
+  totalExplainedVariance: number;
+  classes: string[];
+  points: PcaPoint[];
+  centroids: Array<{
+    className: string;
+    sampleCount: number;
+    pc1: number;
+    pc2: number;
+  }>;
+  topPc1Bands: PcaAxisLoading[];
+  topPc2Bands: PcaAxisLoading[];
+  activeClipPoint: {
+    fileName: string;
+    relativePath: string;
+    predictedClass: string;
+    confidence: number;
+    pc1: number;
+    pc2: number;
+  } | null;
+}
+
+export interface GridSearchEntry {
+  configId: string;
+  rank: number;
+  architectureId: ModelArchitectureId;
+  architectureName: string;
+  learningRate: number;
+  batchSize: number;
+  epochs: number;
+  splitStrategy: SplitStrategy;
+  cvFolds: number;
+  classWeighted: boolean;
+  augmentJitter: boolean;
+  testAccuracy: number;
+  macroF1: number;
+  weightedF1: number;
+  finalTestLoss: number;
+  bestEpoch: number;
+  durationMs: number;
+  promoted: boolean;
+}
+
+export interface GridSearchJobStatus {
+  jobId: string;
+  datasetId: DatasetId;
+  status: 'running' | 'completed' | 'stopped' | 'failed';
+  totalConfigs: number;
+  completedConfigs: number;
+  currentConfigLabel: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  results: GridSearchEntry[];
+  error: string | null;
+}
 
 interface PersistedStudioState {
   version: number;
@@ -191,11 +305,19 @@ const experimentsStore: ExperimentRecord[] = [];
 const predictionHistory: PredictionHistoryEntry[] = [];
 const activityFeed: ActivityEvent[] = [];
 const customDatasets: DatasetCatalogEntry[] = [];
+const curationStore = new Map<DatasetId, CurationDatasetState>();
+const curationDirtySet = new Set<DatasetId>();
 
 interface InternalJob extends TrainingJobStatus {
   cancelRequested: boolean;
 }
+interface InternalGridJob extends GridSearchJobStatus {
+  cancelRequested: boolean;
+  trainedModels: Map<string, TrainedMlpModel>;
+}
 const trainingJobs = new Map<string, InternalJob>();
+const gridSearchJobs = new Map<string, InternalGridJob>();
+const latestGridJobByDataset = new Map<DatasetId, string>();
 
 let idCounter = 1;
 function nextId(prefix: string): string {
@@ -239,6 +361,66 @@ function persistCustomDatasets(): void {
 }
 
 loadCustomDatasets();
+
+function getOrCreateCurationState(datasetId: DatasetId): CurationDatasetState {
+  let state = curationStore.get(datasetId);
+  if (!state) {
+    state = { relabels: {}, excluded: [], appendedClips: [] };
+    curationStore.set(datasetId, state);
+  }
+  return state;
+}
+
+function loadCurationState(): void {
+  try {
+    if (!fs.existsSync(CURATION_FILE)) return;
+    const raw = fs.readFileSync(CURATION_FILE, 'utf-8');
+    const parsed = JSON.parse(raw) as Record<string, Partial<CurationDatasetState>>;
+    if (parsed && typeof parsed === 'object') {
+      for (const [dsId, val] of Object.entries(parsed)) {
+        if (!val || typeof val !== 'object') continue;
+        curationStore.set(dsId, {
+          relabels: val.relabels && typeof val.relabels === 'object' ? { ...val.relabels } : {},
+          excluded: Array.isArray(val.excluded) ? val.excluded.filter((x): x is string => typeof x === 'string') : [],
+          appendedClips: Array.isArray(val.appendedClips) ? val.appendedClips : [],
+        });
+      }
+    }
+  } catch {
+    // Gracefully start without curation overrides
+  }
+}
+
+function persistCurationState(): void {
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    const obj: Record<string, CurationDatasetState> = {};
+    for (const [dsId, val] of curationStore.entries()) {
+      obj[dsId] = val;
+    }
+    const tmpPath = `${CURATION_FILE}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, JSON.stringify(obj, null, 2), 'utf-8');
+    fs.renameSync(tmpPath, CURATION_FILE);
+  } catch {
+    // Non-fatal
+  }
+}
+
+loadCurationState();
+
+export function getCurationSummary(datasetId: DatasetId): CurationSummary {
+  const st = curationStore.get(datasetId);
+  const relabeledCount = st ? Object.keys(st.relabels).length : 0;
+  const excludedCount = st ? st.excluded.length : 0;
+  const appendedCount = st ? st.appendedClips.length : 0;
+  return {
+    relabeledCount,
+    excludedCount,
+    appendedCount,
+    hasChanges: relabeledCount > 0 || excludedCount > 0 || appendedCount > 0,
+    retrainRecommended: curationDirtySet.has(datasetId),
+  };
+}
 
 export function isCustomDatasetId(datasetId: DatasetId): boolean {
   return customDatasets.some((d) => d.id === datasetId);
@@ -421,8 +603,12 @@ interface RawCsvRow {
   fold: number;
   classId: string;
   className: string;
+  originalClassName: string;
   relativePath: string;
   exists: boolean;
+  isRelabeled: boolean;
+  isExcluded: boolean;
+  isAppended: boolean;
 }
 
 function readRawCsvRows(datasetId: DatasetId): RawCsvRow[] {
@@ -431,11 +617,13 @@ function readRawCsvRows(datasetId: DatasetId): RawCsvRow[] {
   const content = fs.readFileSync(csvPath, 'utf-8').trim();
   const lines = content.split(/\r?\n/).slice(1);
   const isCustom = isCustomDatasetId(datasetId);
+  const curation = curationStore.get(datasetId);
+  const excludedSet = new Set(curation?.excluded ?? []);
 
-  return lines
+  const baseRows: RawCsvRow[] = lines
     .filter((line) => line.trim().length > 0)
     .map((line, index) => {
-      const [sliceFileName, fsId, salience, foldStr, classId, className] = line
+      const [sliceFileName, fsId, salience, foldStr, classId, rawClassName] = line
         .split(',')
         .map((s) => s.trim());
       const fold = Number.parseInt(foldStr, 10);
@@ -443,6 +631,7 @@ function readRawCsvRows(datasetId: DatasetId): RawCsvRow[] {
         ? `custom/${datasetId}/fold${fold}/${sliceFileName}`
         : `fold${fold}/${sliceFileName}`;
       const fullPath = path.join(AUDIO_DIR, relativePath);
+      const overridden = curation?.relabels[relativePath];
       return {
         rowIndex: index + 1,
         sliceFileName,
@@ -450,11 +639,38 @@ function readRawCsvRows(datasetId: DatasetId): RawCsvRow[] {
         salience,
         fold,
         classId,
-        className,
+        className: overridden ?? rawClassName,
+        originalClassName: rawClassName,
         relativePath,
         exists: fs.existsSync(fullPath),
+        isRelabeled: overridden !== undefined && overridden !== rawClassName,
+        isExcluded: excludedSet.has(relativePath),
+        isAppended: false,
       };
     });
+
+  const appended = curation?.appendedClips ?? [];
+  const appendedRows: RawCsvRow[] = appended.map((clip, i) => {
+    const fullPath = path.join(AUDIO_DIR, clip.relativePath);
+    const overridden = curation?.relabels[clip.relativePath];
+    return {
+      rowIndex: baseRows.length + i + 1,
+      sliceFileName: clip.sliceFileName,
+      fsId: clip.fsId,
+      salience: '1',
+      fold: clip.fold,
+      classId: '99',
+      className: overridden ?? clip.className,
+      originalClassName: clip.className,
+      relativePath: clip.relativePath,
+      exists: fs.existsSync(fullPath),
+      isRelabeled: overridden !== undefined && overridden !== clip.className,
+      isExcluded: excludedSet.has(clip.relativePath),
+      isAppended: true,
+    };
+  });
+
+  return [...baseRows, ...appendedRows];
 }
 
 function sanitizeSlug(raw: string): string {
@@ -650,8 +866,185 @@ export function deleteCustomDataset(datasetId: DatasetId): boolean {
     }
   }
 
+  // Clear curation overrides and appended audio for deleted custom dataset
+  curationStore.delete(datasetId);
+  curationDirtySet.delete(datasetId);
+  persistCurationState();
+  try {
+    const appDir = path.resolve(APPENDED_AUDIO_DIR, datasetId);
+    if (appDir.startsWith(APPENDED_AUDIO_DIR + path.sep) && fs.existsSync(appDir)) {
+      fs.rmSync(appDir, { recursive: true, force: true });
+    }
+  } catch {
+    // Ignore cleanup errors
+  }
+
   recordActivity('dataset', 'datasetM2', `Deleted custom dataset "${entry.name}"`, `Removed ${entry.csvName} and audio files`);
   return true;
+}
+
+export function relabelDatasetRow(
+  datasetId: DatasetId,
+  relativePath: string,
+  newClassName: string
+): { curationSummary: CurationSummary } {
+  const cleanClass = sanitizeClassName(newClassName);
+  if (!cleanClass) {
+    throw new Error('Provide a valid class label (letters, numbers, underscores, or hyphens).');
+  }
+  const rows = readRawCsvRows(datasetId);
+  const target = rows.find((r) => r.relativePath === relativePath);
+  if (!target) {
+    throw new Error(`Sample not found in dataset "${datasetId}": ${relativePath}`);
+  }
+  const st = getOrCreateCurationState(datasetId);
+  if (cleanClass === target.originalClassName) {
+    delete st.relabels[relativePath];
+  } else {
+    st.relabels[relativePath] = cleanClass;
+  }
+  persistCurationState();
+  qualityCache.delete(datasetId);
+  curationDirtySet.add(datasetId);
+  recordActivity(
+    'dataset',
+    datasetId,
+    `Relabeled ${target.sliceFileName}`,
+    `${target.className} → ${cleanClass}`
+  );
+  return { curationSummary: getCurationSummary(datasetId) };
+}
+
+export function setRowExcluded(
+  datasetId: DatasetId,
+  relativePath: string,
+  excluded: boolean
+): { curationSummary: CurationSummary } {
+  const rows = readRawCsvRows(datasetId);
+  const target = rows.find((r) => r.relativePath === relativePath);
+  if (!target) {
+    throw new Error(`Sample not found in dataset "${datasetId}": ${relativePath}`);
+  }
+  const st = getOrCreateCurationState(datasetId);
+  const nextSet = new Set(st.excluded);
+  if (excluded) nextSet.add(relativePath);
+  else nextSet.delete(relativePath);
+  st.excluded = Array.from(nextSet);
+  persistCurationState();
+  qualityCache.delete(datasetId);
+  curationDirtySet.add(datasetId);
+  recordActivity(
+    'dataset',
+    datasetId,
+    `${excluded ? 'Excluded' : 'Restored'} ${target.sliceFileName}`,
+    `${target.className} · fold ${target.fold}`
+  );
+  return { curationSummary: getCurationSummary(datasetId) };
+}
+
+export function excludeAllOutliers(datasetId: DatasetId): {
+  newlyExcluded: number;
+  curationSummary: CurationSummary;
+} {
+  const rows = loadCsvRows(datasetId);
+  const st = getOrCreateCurationState(datasetId);
+  const set = new Set(st.excluded);
+  let newlyExcluded = 0;
+  for (const r of rows) {
+    if (r.exists && r.isOutlier && !set.has(r.relativePath)) {
+      set.add(r.relativePath);
+      newlyExcluded++;
+    }
+  }
+  st.excluded = Array.from(set);
+  if (newlyExcluded > 0) {
+    persistCurationState();
+    qualityCache.delete(datasetId);
+    curationDirtySet.add(datasetId);
+    recordActivity(
+      'dataset',
+      datasetId,
+      `Excluded ${newlyExcluded} statistical outlier clip(s)`,
+      'Outliers flagged for exclusion from training'
+    );
+  }
+  return { newlyExcluded, curationSummary: getCurationSummary(datasetId) };
+}
+
+export function appendClipToDataset(
+  datasetId: DatasetId,
+  params: {
+    fileName: string;
+    className: string;
+    fold?: number;
+    wavBase64: string;
+  }
+): { clip: AppendedClipEntry; curationSummary: CurationSummary } {
+  const cleanClass = sanitizeClassName(params.className ?? '');
+  if (!cleanClass) {
+    throw new Error('Provide a valid class label.');
+  }
+  const stripped = (params.wavBase64 ?? '').includes(',')
+    ? params.wavBase64.split(',')[1]
+    : (params.wavBase64 ?? '');
+  const buffer = Buffer.from(stripped, 'base64');
+  if (buffer.length === 0) {
+    throw new Error('Audio payload is empty.');
+  }
+  // Verify valid PCM WAV via DSP pipeline
+  decodeAndExtractWav(buffer);
+
+  const st = getOrCreateCurationState(datasetId);
+  const safeBase = sanitizeWavFileName(params.fileName || `clip_${Date.now()}.wav`, st.appendedClips.length + 1);
+  const uniqueName = `${safeBase.replace(/\.wav$/i, '')}_${String(Date.now()).slice(-5)}.wav`;
+  const fold =
+    typeof params.fold === 'number' && params.fold >= 1 && params.fold <= 5
+      ? Math.round(params.fold)
+      : (st.appendedClips.length % 5) + 1;
+
+  const targetDir = path.join(APPENDED_AUDIO_DIR, datasetId);
+  fs.mkdirSync(targetDir, { recursive: true });
+  const relativePath = `appended/${datasetId}/${uniqueName}`;
+  fs.writeFileSync(path.join(AUDIO_DIR, relativePath), buffer);
+
+  const clip: AppendedClipEntry = {
+    sliceFileName: uniqueName,
+    relativePath,
+    className: cleanClass,
+    fold,
+    fsId: String(950000 + st.appendedClips.length + 1),
+    addedAt: new Date().toISOString(),
+  };
+  st.appendedClips.push(clip);
+  persistCurationState();
+  qualityCache.delete(datasetId);
+  curationDirtySet.add(datasetId);
+
+  recordActivity(
+    'dataset',
+    datasetId,
+    `Appended ${uniqueName} to "${cleanClass}"`,
+    `Assigned to fold ${fold} · retrain recommended`
+  );
+  return { clip, curationSummary: getCurationSummary(datasetId) };
+}
+
+export function resetDatasetCuration(datasetId: DatasetId): {
+  curationSummary: CurationSummary;
+} {
+  const st = getOrCreateCurationState(datasetId);
+  st.relabels = {};
+  st.excluded = [];
+  persistCurationState();
+  qualityCache.delete(datasetId);
+  curationDirtySet.add(datasetId);
+  recordActivity(
+    'dataset',
+    datasetId,
+    'Reset dataset relabels & exclusions',
+    'Restored original CSV labels and un-excluded clips (appended clips kept)'
+  );
+  return { curationSummary: getCurationSummary(datasetId) };
 }
 
 function computeVectorNorm(vec: number[]): number {
@@ -747,24 +1140,24 @@ export function listStandaloneTestFiles(): Array<{
 }
 
 function buildMlpSamples(datasetId: DatasetId): MlpSample[] {
-  const rows = readRawCsvRows(datasetId);
-  const samples: MlpSample[] = [];
-  for (const row of rows) {
-    if (!row.exists) continue;
-    try {
-      const decoded = getOrDecodeAudio(row.relativePath);
-      samples.push({
-        id: `${datasetId}-${row.rowIndex}`,
-        fileName: row.sliceFileName,
-        fold: row.fold,
-        className: row.className,
-        features: decoded.mfcc,
-      });
-    } catch {
-      // Skip unreadable files
-    }
-  }
-  return samples;
+  const rawRows = readRawCsvRows(datasetId);
+  return rawRows
+    .filter((row) => row.exists && !row.isExcluded)
+    .map((row) => {
+      try {
+        const decoded = getOrDecodeAudio(row.relativePath);
+        return {
+          id: `${datasetId}-${row.rowIndex}`,
+          fileName: row.sliceFileName,
+          fold: row.fold,
+          className: row.className,
+          features: decoded.mfcc,
+        };
+      } catch {
+        return null;
+      }
+    })
+    .filter((s): s is MlpSample => s !== null);
 }
 
 export function serializeModel(model: TrainedMlpModel): SerializedModelSummary {
@@ -900,6 +1293,7 @@ export function retrainModel(
   const trained = trainMlpClassifier(datasetId, samples, options);
   modelCache.set(datasetId, trained);
   savePersistedModel(trained);
+  curationDirtySet.delete(datasetId);
   const summary = serializeModel(trained);
   const experiment = saveExperimentInternal(summary, false, options.experimentName);
   const splitLabel =
@@ -924,6 +1318,7 @@ export function resetModelToBaseline(datasetId: DatasetId): {
   const trained = trainMlpClassifier(datasetId, samples, defaults);
   modelCache.set(datasetId, trained);
   savePersistedModel(trained);
+  curationDirtySet.delete(datasetId);
   const summary = serializeModel(trained);
   const experiment = saveExperimentInternal(
     summary,
@@ -1051,6 +1446,7 @@ export function startAsyncTraining(
       if (trained.epochsTrained > 0) {
         modelCache.set(datasetId, trained);
         savePersistedModel(trained);
+        curationDirtySet.delete(datasetId);
         const summary = serializeModel(trained);
         const exp = saveExperimentInternal(summary, stoppedEarly, options.experimentName);
         job.model = summary;
@@ -1119,6 +1515,344 @@ export function stopTrainingJob(jobId: string): TrainingJobStatus | null {
   return serializeJob(job);
 }
 
+function serializeGridJob(job: InternalGridJob): GridSearchJobStatus {
+  return {
+    jobId: job.jobId,
+    datasetId: job.datasetId,
+    status: job.status,
+    totalConfigs: job.totalConfigs,
+    completedConfigs: job.completedConfigs,
+    currentConfigLabel: job.currentConfigLabel,
+    startedAt: job.startedAt,
+    finishedAt: job.finishedAt,
+    results: [...job.results],
+    error: job.error,
+  };
+}
+
+function rankGridResults(results: GridSearchEntry[]): void {
+  results.sort((a, b) => {
+    if (b.macroF1 !== a.macroF1) return b.macroF1 - a.macroF1;
+    if (b.testAccuracy !== a.testAccuracy) return b.testAccuracy - a.testAccuracy;
+    return a.finalTestLoss - b.finalTestLoss;
+  });
+  results.forEach((r, idx) => {
+    r.rank = idx + 1;
+  });
+}
+
+export function startGridSearch(
+  datasetId: DatasetId,
+  options: {
+    architectures?: ModelArchitectureId[];
+    learningRates?: number[];
+    batchSizes?: number[];
+    epochs?: number;
+    splitStrategy?: SplitStrategy;
+    cvFolds?: number;
+    classWeighted?: boolean;
+    augmentJitter?: boolean;
+  }
+): GridSearchJobStatus {
+  const validArchs = (options.architectures ?? ['compact_mlp', 'basic_mlp']).filter(
+    (a): a is ModelArchitectureId => a in MODEL_ARCHITECTURES
+  );
+  const archList = validArchs.length > 0 ? Array.from(new Set(validArchs)) : (['basic_mlp'] as ModelArchitectureId[]);
+  const lrList = Array.from(
+    new Set(
+      (options.learningRates ?? [0.001, 0.0025])
+        .filter((x) => typeof x === 'number' && Number.isFinite(x) && x > 0 && x <= 0.05)
+    )
+  );
+  const batchList = Array.from(
+    new Set(
+      (options.batchSizes ?? [16, 32])
+        .filter((x) => typeof x === 'number' && Number.isFinite(x) && x >= 4 && x <= 128)
+        .map((x) => Math.round(x))
+    )
+  );
+
+  const lrs = lrList.length > 0 ? lrList : [0.0025];
+  const batches = batchList.length > 0 ? batchList : [32];
+  const epochs = Math.max(10, Math.min(180, Math.round(options.epochs ?? 45)));
+  const splitStrategy: SplitStrategy =
+    options.splitStrategy === 'kfold_cv' || options.splitStrategy === 'random_80_20'
+      ? options.splitStrategy
+      : 'deduplicated_80_20';
+  const cvFolds = Math.max(2, Math.min(10, Math.round(options.cvFolds ?? 3)));
+  const classWeighted = typeof options.classWeighted === 'boolean' ? options.classWeighted : true;
+  const augmentJitter = typeof options.augmentJitter === 'boolean' ? options.augmentJitter : true;
+
+  const combos: Array<{ archId: ModelArchitectureId; lr: number; batchSize: number }> = [];
+  for (const archId of archList) {
+    for (const lr of lrs) {
+      for (const batchSize of batches) {
+        if (combos.length < 12) {
+          combos.push({ archId, lr, batchSize });
+        }
+      }
+    }
+  }
+
+  const jobId = nextId('grid');
+  const job: InternalGridJob = {
+    jobId,
+    datasetId,
+    status: 'running',
+    totalConfigs: combos.length,
+    completedConfigs: 0,
+    currentConfigLabel: null,
+    startedAt: new Date().toISOString(),
+    finishedAt: null,
+    results: [],
+    error: null,
+    cancelRequested: false,
+    trainedModels: new Map(),
+  };
+
+  gridSearchJobs.set(jobId, job);
+  latestGridJobByDataset.set(datasetId, jobId);
+
+  recordActivity(
+    'experiment',
+    datasetId,
+    `Started grid search sweep (${combos.length} configs)`,
+    `${archList.length} archs · ${lrs.length} LRs · ${batches.length} batch sizes · ${epochs} ep`
+  );
+
+  setImmediate(async () => {
+    try {
+      const samples = buildMlpSamples(datasetId);
+      for (let i = 0; i < combos.length; i++) {
+        if (job.cancelRequested) {
+          job.status = 'stopped';
+          break;
+        }
+        const cfg = combos[i];
+        const archSpec = MODEL_ARCHITECTURES[cfg.archId];
+        job.currentConfigLabel = `${archSpec.name} · lr=${cfg.lr} · bs=${cfg.batchSize}`;
+
+        const { model: trained } = await trainMlpClassifierAsync(
+          datasetId,
+          samples,
+          {
+            architectureId: cfg.archId,
+            learningRate: cfg.lr,
+            batchSize: cfg.batchSize,
+            epochs,
+            splitStrategy,
+            cvFolds,
+            classWeighted,
+            augmentJitter,
+          },
+          {
+            shouldStop: () => job.cancelRequested,
+          }
+        );
+
+        if (job.cancelRequested && trained.epochsTrained === 0) {
+          job.status = 'stopped';
+          break;
+        }
+
+        const configId = `${jobId}-c${i + 1}`;
+        job.trainedModels.set(configId, trained);
+        job.results.push({
+          configId,
+          rank: i + 1,
+          architectureId: trained.architectureId,
+          architectureName: trained.architectureName,
+          learningRate: trained.learningRate,
+          batchSize: trained.batchSize,
+          epochs: trained.epochsTrained,
+          splitStrategy: trained.splitStrategy,
+          cvFolds,
+          classWeighted: trained.classWeighted,
+          augmentJitter: trained.augmentJitter,
+          testAccuracy: trained.testAccuracy,
+          macroF1: trained.macroF1,
+          weightedF1: trained.weightedF1,
+          finalTestLoss: trained.finalTestLoss,
+          bestEpoch: trained.bestEpoch,
+          durationMs: trained.durationMs,
+          promoted: false,
+        });
+        rankGridResults(job.results);
+        job.completedConfigs = i + 1;
+      }
+
+      if (job.status === 'running') {
+        job.status = job.cancelRequested ? 'stopped' : 'completed';
+      }
+      job.currentConfigLabel = null;
+      job.finishedAt = new Date().toISOString();
+
+      const winner = job.results[0];
+      if (winner) {
+        recordActivity(
+          'experiment',
+          datasetId,
+          `Grid search ${job.status} (${job.completedConfigs}/${job.totalConfigs})`,
+          `Best: ${winner.architectureName} lr=${winner.learningRate} bs=${winner.batchSize} · F1 ${(winner.macroF1 * 100).toFixed(1)}%`
+        );
+      }
+    } catch (err) {
+      job.status = 'failed';
+      job.error = err instanceof Error ? err.message : 'Grid search failed';
+      job.finishedAt = new Date().toISOString();
+    }
+  });
+
+  return serializeGridJob(job);
+}
+
+export function getGridSearchStatus(jobId: string): GridSearchJobStatus | null {
+  const job = gridSearchJobs.get(jobId);
+  return job ? serializeGridJob(job) : null;
+}
+
+export function getLatestGridSearchForDataset(datasetId: DatasetId): GridSearchJobStatus | null {
+  const id = latestGridJobByDataset.get(datasetId);
+  if (!id) return null;
+  return getGridSearchStatus(id);
+}
+
+export function stopGridSearch(jobId: string): GridSearchJobStatus | null {
+  const job = gridSearchJobs.get(jobId);
+  if (!job) return null;
+  job.cancelRequested = true;
+  return serializeGridJob(job);
+}
+
+export function promoteGridSearchResult(
+  jobId: string,
+  configId: string
+): { model: SerializedModelSummary; experiment: ExperimentRecord; job: GridSearchJobStatus } {
+  const job = gridSearchJobs.get(jobId);
+  if (!job) throw new Error('Grid search job not found.');
+  const model = job.trainedModels.get(configId);
+  if (!model) throw new Error('Grid search candidate weights are no longer available.');
+
+  modelCache.set(job.datasetId, model);
+  savePersistedModel(model);
+  curationDirtySet.delete(job.datasetId);
+
+  job.results.forEach((r) => {
+    r.promoted = r.configId === configId;
+  });
+
+  const summary = serializeModel(model);
+  const exp = saveExperimentInternal(
+    summary,
+    false,
+    `Grid Winner · ${model.architectureName} (lr=${model.learningRate}, bs=${model.batchSize})`
+  );
+  recordActivity(
+    'training',
+    job.datasetId,
+    `Promoted grid search winner`,
+    `${model.architectureName} · lr=${model.learningRate}, bs=${model.batchSize} · F1 ${(model.macroF1 * 100).toFixed(1)}%`
+  );
+  return { model: summary, experiment: exp, job: serializeGridJob(job) };
+}
+
+export function computeDatasetPca(
+  datasetId: DatasetId,
+  activeClipPath?: string
+): DatasetPcaReport {
+  const rows = loadCsvRows(datasetId);
+  const model = getOrTrainModel(datasetId);
+
+  // Deduplicate by fold+fileName for clean unique feature-space geometry
+  const seenKeys = new Set<string>();
+  const uniqueEntries: Array<{
+    row: CsvRow;
+    mfcc: number[];
+    prediction: PredictionResult;
+  }> = [];
+
+  for (const row of rows) {
+    if (!row.exists) continue;
+    const key = `${row.fold}::${row.sliceFileName.toLowerCase()}`;
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    try {
+      const decoded = getOrDecodeAudio(row.relativePath);
+      const prediction = predictWithMlp(model, decoded.mfcc);
+      uniqueEntries.push({ row, mfcc: decoded.mfcc, prediction });
+    } catch {
+      // Skip unreadable WAV files
+    }
+  }
+
+  const fit = computePca2D(uniqueEntries.map((e) => e.mfcc));
+  const points: PcaPoint[] = uniqueEntries.map((entry, idx) => {
+    const [pc1, pc2] = fit.coords[idx];
+    return {
+      rowIndex: entry.row.rowIndex,
+      fileName: entry.row.sliceFileName,
+      relativePath: entry.row.relativePath,
+      fold: entry.row.fold,
+      className: entry.row.className,
+      originalClassName: entry.row.originalClassName ?? entry.row.className,
+      predictedClass: entry.prediction.predictedClass,
+      confidence: Number(entry.prediction.confidence.toFixed(4)),
+      isCorrect: entry.prediction.predictedClass === entry.row.className,
+      isDuplicate: entry.row.isDuplicate,
+      isOutlier: entry.row.isOutlier,
+      isExcluded: Boolean(entry.row.isExcluded),
+      isRelabeled: Boolean(entry.row.isRelabeled),
+      isAppended: Boolean(entry.row.isAppended),
+      durationSeconds: entry.row.durationSeconds,
+      rmsEnergy: entry.row.rmsEnergy,
+      pc1,
+      pc2,
+    };
+  });
+
+  const centroids = model.classCentroids.map((c) => {
+    const [pc1, pc2] = projectVectorToPca(fit.basis, c.meanMfcc);
+    return {
+      className: c.className,
+      sampleCount: c.sampleCount,
+      pc1,
+      pc2,
+    };
+  });
+
+  let activeClipPoint: DatasetPcaReport['activeClipPoint'] = null;
+  if (activeClipPath && fit.basis.dim > 0) {
+    try {
+      const decoded = getOrDecodeAudio(activeClipPath);
+      const pred = predictWithMlp(model, decoded.mfcc);
+      const [pc1, pc2] = projectVectorToPca(fit.basis, decoded.mfcc);
+      activeClipPoint = {
+        fileName: path.basename(activeClipPath),
+        relativePath: activeClipPath,
+        predictedClass: pred.predictedClass,
+        confidence: Number(pred.confidence.toFixed(4)),
+        pc1,
+        pc2,
+      };
+    } catch {
+      // Optional overlay failure is non-fatal
+    }
+  }
+
+  return {
+    datasetId,
+    totalPoints: points.length,
+    explainedVarianceRatio: fit.basis.explainedVarianceRatio,
+    totalExplainedVariance: fit.basis.totalExplainedVariance,
+    classes: Array.from(new Set(points.map((p) => p.className))).sort(),
+    points,
+    centroids,
+    topPc1Bands: fit.basis.topPc1Bands,
+    topPc2Bands: fit.basis.topPc2Bands,
+    activeClipPoint,
+  };
+}
+
 export function listExperiments(datasetId?: DatasetId): ExperimentRecord[] {
   if (!datasetId) return [...experimentsStore];
   return experimentsStore.filter((e) => e.datasetId === datasetId);
@@ -1162,6 +1896,7 @@ export function getDatasetOverview(datasetId: DatasetId): {
   quality: DatasetQualityReport;
   model: SerializedModelSummary;
   architectures: typeof MODEL_ARCHITECTURES;
+  curationSummary: CurationSummary;
 } {
   const rows = loadCsvRows(datasetId);
   const quality = getDatasetQuality(datasetId);
@@ -1178,6 +1913,7 @@ export function getDatasetOverview(datasetId: DatasetId): {
     quality,
     model: serializeModel(model),
     architectures: MODEL_ARCHITECTURES,
+    curationSummary: getCurationSummary(datasetId),
   };
 }
 

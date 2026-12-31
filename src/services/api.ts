@@ -2,12 +2,15 @@ import type {
   ActivityEvent,
   BatchPredictionItemInput,
   BatchPredictionResponse,
+  CurationSummary,
   CustomDatasetImportSample,
   DatasetCatalogEntry,
   DatasetId,
   DatasetOverview,
+  DatasetPcaReport,
   DiagnosticReport,
   ExperimentRecord,
+  GridSearchJobStatus,
   InspectedSample,
   ModelArchitectureId,
   ModelSummary,
@@ -195,5 +198,107 @@ export function fetchDiagnosticReport(params: {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(params),
+  });
+}
+
+export function fetchDatasetPca(
+  datasetId: DatasetId,
+  activeClipPath?: string
+): Promise<DatasetPcaReport> {
+  const qs = activeClipPath ? `?activeClipPath=${encodeURIComponent(activeClipPath)}` : '';
+  return requestJson<DatasetPcaReport>(`/api/datasets/${encodeURIComponent(datasetId)}/pca${qs}`);
+}
+
+export function relabelDatasetRowRequest(
+  datasetId: DatasetId,
+  relativePath: string,
+  newClassName: string
+): Promise<{ curationSummary: CurationSummary }> {
+  return requestJson(`/api/datasets/${encodeURIComponent(datasetId)}/curation/relabel`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ relativePath, newClassName }),
+  });
+}
+
+export function setRowExcludedRequest(
+  datasetId: DatasetId,
+  relativePath: string,
+  excluded: boolean
+): Promise<{ curationSummary: CurationSummary }> {
+  return requestJson(`/api/datasets/${encodeURIComponent(datasetId)}/curation/exclude`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ relativePath, excluded }),
+  });
+}
+
+export function excludeAllOutliersRequest(
+  datasetId: DatasetId
+): Promise<{ newlyExcluded: number; curationSummary: CurationSummary }> {
+  return requestJson(`/api/datasets/${encodeURIComponent(datasetId)}/curation/exclude-outliers`, {
+    method: 'POST',
+  });
+}
+
+export function appendClipToDatasetRequest(
+  datasetId: DatasetId,
+  params: { fileName: string; className: string; fold?: number; wavBase64: string }
+): Promise<{ curationSummary: CurationSummary }> {
+  return requestJson(`/api/datasets/${encodeURIComponent(datasetId)}/curation/append`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+}
+
+export function resetDatasetCurationRequest(
+  datasetId: DatasetId
+): Promise<{ curationSummary: CurationSummary }> {
+  return requestJson(`/api/datasets/${encodeURIComponent(datasetId)}/curation/reset`, {
+    method: 'POST',
+  });
+}
+
+export function startGridSearchRequest(params: {
+  datasetId: DatasetId;
+  architectures: ModelArchitectureId[];
+  learningRates: number[];
+  batchSizes: number[];
+  epochs: number;
+  splitStrategy: SplitStrategy;
+  cvFolds?: number;
+  classWeighted: boolean;
+  augmentJitter: boolean;
+}): Promise<GridSearchJobStatus> {
+  return requestJson('/api/train/grid-search', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(params),
+  });
+}
+
+export function fetchGridSearchStatus(jobId: string): Promise<GridSearchJobStatus> {
+  return requestJson(`/api/train/grid-search/${encodeURIComponent(jobId)}`);
+}
+
+export function fetchLatestGridSearch(datasetId: DatasetId): Promise<{ job: GridSearchJobStatus | null }> {
+  return requestJson(`/api/train/grid-search/latest/${encodeURIComponent(datasetId)}`);
+}
+
+export function stopGridSearchRequest(jobId: string): Promise<GridSearchJobStatus> {
+  return requestJson(`/api/train/grid-search/${encodeURIComponent(jobId)}/stop`, {
+    method: 'POST',
+  });
+}
+
+export function promoteGridSearchWinnerRequest(
+  jobId: string,
+  configId: string
+): Promise<{ model: ModelSummary; experiment: ExperimentRecord; job: GridSearchJobStatus }> {
+  return requestJson(`/api/train/grid-search/${encodeURIComponent(jobId)}/promote`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ configId }),
   });
 }

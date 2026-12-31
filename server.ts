@@ -2,13 +2,18 @@ import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  appendClipToDataset,
   buildDiagnosticAnalysis,
+  computeDatasetPca,
   deleteCustomDataset,
   deleteExperiment,
+  excludeAllOutliers,
   exportFilteredDataset,
   exportTrainedModelJson,
   getDatasetOverview,
   getDatasetQuality,
+  getGridSearchStatus,
+  getLatestGridSearchForDataset,
   getTrainingJobStatus,
   importCustomDataset,
   inspectAudio,
@@ -21,11 +26,17 @@ import {
   predictBatchAudio,
   predictFromDatasetFile,
   predictFromWavBuffer,
+  promoteGridSearchResult,
+  relabelDatasetRow,
+  resetDatasetCuration,
   resetModelToBaseline,
   resolveSafeAudioPath,
   retrainModel,
   saveCustomExperiment,
+  setRowExcluded,
   startAsyncTraining,
+  startGridSearch,
+  stopGridSearch,
   stopTrainingJob,
   type DatasetId,
 } from './server/datasetService.ts';
@@ -115,6 +126,69 @@ async function startServer() {
       res.json(getDatasetQuality(datasetId));
     } catch (error) {
       res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to inspect dataset quality' });
+    }
+  });
+
+  app.get('/api/datasets/:datasetId/pca', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.params.datasetId);
+      const activeClipPath = typeof req.query.activeClipPath === 'string' ? req.query.activeClipPath : undefined;
+      res.json(computeDatasetPca(datasetId, activeClipPath));
+    } catch (error) {
+      res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to compute PCA projection' });
+    }
+  });
+
+  app.post('/api/datasets/:datasetId/curation/relabel', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.params.datasetId);
+      const relativePath = typeof req.body?.relativePath === 'string' ? req.body.relativePath : '';
+      const newClassName = typeof req.body?.newClassName === 'string' ? req.body.newClassName : '';
+      res.json(relabelDatasetRow(datasetId, relativePath, newClassName));
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to relabel clip' });
+    }
+  });
+
+  app.post('/api/datasets/:datasetId/curation/exclude', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.params.datasetId);
+      const relativePath = typeof req.body?.relativePath === 'string' ? req.body.relativePath : '';
+      const excluded = Boolean(req.body?.excluded);
+      res.json(setRowExcluded(datasetId, relativePath, excluded));
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to update clip exclusion' });
+    }
+  });
+
+  app.post('/api/datasets/:datasetId/curation/exclude-outliers', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.params.datasetId);
+      res.json(excludeAllOutliers(datasetId));
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to exclude outliers' });
+    }
+  });
+
+  app.post('/api/datasets/:datasetId/curation/append', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.params.datasetId);
+      const fileName = typeof req.body?.fileName === 'string' ? req.body.fileName : 'clip.wav';
+      const className = typeof req.body?.className === 'string' ? req.body.className : '';
+      const fold = typeof req.body?.fold === 'number' ? req.body.fold : undefined;
+      const wavBase64 = typeof req.body?.wavBase64 === 'string' ? req.body.wavBase64 : '';
+      res.status(201).json(appendClipToDataset(datasetId, { fileName, className, fold, wavBase64 }));
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to append clip' });
+    }
+  });
+
+  app.post('/api/datasets/:datasetId/curation/reset', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.params.datasetId);
+      res.json(resetDatasetCuration(datasetId));
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to reset curation' });
     }
   });
 
@@ -334,6 +408,65 @@ async function startServer() {
       res.json(result);
     } catch (error) {
       res.status(500).json({ error: error instanceof Error ? error.message : 'Failed to reset model' });
+    }
+  });
+
+  app.post('/api/train/grid-search', (req, res) => {
+    try {
+      const datasetId = parseDatasetId(req.body?.datasetId);
+      const architectures = Array.isArray(req.body?.architectures) ? req.body.architectures : undefined;
+      const learningRates = Array.isArray(req.body?.learningRates) ? req.body.learningRates : undefined;
+      const batchSizes = Array.isArray(req.body?.batchSizes) ? req.body.batchSizes : undefined;
+      const epochs = typeof req.body?.epochs === 'number' ? req.body.epochs : undefined;
+      const splitStrategy = parseSplitStrategy(req.body?.splitStrategy);
+      const cvFolds = parseCvFolds(req.body?.cvFolds);
+      const classWeighted = typeof req.body?.classWeighted === 'boolean' ? req.body.classWeighted : undefined;
+      const augmentJitter = typeof req.body?.augmentJitter === 'boolean' ? req.body.augmentJitter : undefined;
+      const job = startGridSearch(datasetId, {
+        architectures,
+        learningRates,
+        batchSizes,
+        epochs,
+        splitStrategy,
+        cvFolds,
+        classWeighted,
+        augmentJitter,
+      });
+      res.json(job);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to start grid search' });
+    }
+  });
+
+  app.get('/api/train/grid-search/latest/:datasetId', (req, res) => {
+    const datasetId = parseDatasetId(req.params.datasetId);
+    const status = getLatestGridSearchForDataset(datasetId);
+    res.json({ job: status });
+  });
+
+  app.get('/api/train/grid-search/:jobId', (req, res) => {
+    const status = getGridSearchStatus(req.params.jobId);
+    if (!status) {
+      return res.status(404).json({ error: 'Grid search job not found' });
+    }
+    res.json(status);
+  });
+
+  app.post('/api/train/grid-search/:jobId/stop', (req, res) => {
+    const status = stopGridSearch(req.params.jobId);
+    if (!status) {
+      return res.status(404).json({ error: 'Grid search job not found' });
+    }
+    res.json(status);
+  });
+
+  app.post('/api/train/grid-search/:jobId/promote', (req, res) => {
+    try {
+      const configId = typeof req.body?.configId === 'string' ? req.body.configId : '';
+      const result = promoteGridSearchResult(req.params.jobId, configId);
+      res.json(result);
+    } catch (error) {
+      res.status(400).json({ error: error instanceof Error ? error.message : 'Failed to promote grid winner' });
     }
   });
 

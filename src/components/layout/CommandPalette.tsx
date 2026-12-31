@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AudioLines,
   BrainCircuit,
+  Compass,
   Database,
   FileBarChart2,
   LayoutDashboard,
@@ -85,6 +86,17 @@ export function CommandPalette({
         icon: BrainCircuit,
         action: () => {
           onNavigate('lab');
+          onClose();
+        },
+      },
+      {
+        id: 'nav-features',
+        label: 'Go to Acoustic Feature Map (2D PCA)',
+        category: 'Navigation',
+        hint: 'Clusters & errors',
+        icon: Compass,
+        action: () => {
+          onNavigate('features');
           onClose();
         },
       },

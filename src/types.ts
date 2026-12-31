@@ -1,7 +1,7 @@
 export type DatasetId = string;
 export type ModelArchitectureId = 'basic_mlp' | 'compact_mlp' | 'deep_mlp';
 export type SplitStrategy = 'deduplicated_80_20' | 'kfold_cv' | 'random_80_20';
-export type NavRoute = 'dashboard' | 'studio' | 'lab' | 'explorer' | 'analyst' | 'reports';
+export type NavRoute = 'dashboard' | 'studio' | 'lab' | 'features' | 'explorer' | 'analyst' | 'reports';
 
 export interface DatasetCatalogEntry {
   id: DatasetId;
@@ -267,6 +267,10 @@ export interface CsvRow {
   isDuplicate: boolean;
   isOutlier: boolean;
   outlierReason: string | null;
+  originalClassName?: string;
+  isRelabeled?: boolean;
+  isExcluded?: boolean;
+  isAppended?: boolean;
 }
 
 export interface OutlierFinding {
@@ -310,6 +314,100 @@ export interface DatasetQualityReport {
   };
 }
 
+export interface CurationSummary {
+  relabeledCount: number;
+  excludedCount: number;
+  appendedCount: number;
+  hasChanges: boolean;
+  retrainRecommended: boolean;
+}
+
+export interface PcaAxisLoading {
+  bandIndex: number;
+  loading: number;
+  absLoading: number;
+}
+
+export interface PcaPoint {
+  rowIndex: number;
+  fileName: string;
+  relativePath: string;
+  fold: number;
+  className: string;
+  originalClassName: string;
+  predictedClass: string;
+  confidence: number;
+  isCorrect: boolean;
+  isDuplicate: boolean;
+  isOutlier: boolean;
+  isExcluded: boolean;
+  isRelabeled: boolean;
+  isAppended: boolean;
+  durationSeconds: number | null;
+  rmsEnergy: number | null;
+  pc1: number;
+  pc2: number;
+}
+
+export interface DatasetPcaReport {
+  datasetId: DatasetId;
+  totalPoints: number;
+  explainedVarianceRatio: [number, number];
+  totalExplainedVariance: number;
+  classes: string[];
+  points: PcaPoint[];
+  centroids: Array<{
+    className: string;
+    sampleCount: number;
+    pc1: number;
+    pc2: number;
+  }>;
+  topPc1Bands: PcaAxisLoading[];
+  topPc2Bands: PcaAxisLoading[];
+  activeClipPoint: {
+    fileName: string;
+    relativePath: string;
+    predictedClass: string;
+    confidence: number;
+    pc1: number;
+    pc2: number;
+  } | null;
+}
+
+export interface GridSearchEntry {
+  configId: string;
+  rank: number;
+  architectureId: ModelArchitectureId;
+  architectureName: string;
+  learningRate: number;
+  batchSize: number;
+  epochs: number;
+  splitStrategy: SplitStrategy;
+  cvFolds: number;
+  classWeighted: boolean;
+  augmentJitter: boolean;
+  testAccuracy: number;
+  macroF1: number;
+  weightedF1: number;
+  finalTestLoss: number;
+  bestEpoch: number;
+  durationMs: number;
+  promoted: boolean;
+}
+
+export interface GridSearchJobStatus {
+  jobId: string;
+  datasetId: DatasetId;
+  status: 'running' | 'completed' | 'stopped' | 'failed';
+  totalConfigs: number;
+  completedConfigs: number;
+  currentConfigLabel: string | null;
+  startedAt: string;
+  finishedAt: string | null;
+  results: GridSearchEntry[];
+  error: string | null;
+}
+
 export interface DatasetOverview {
   datasetId: DatasetId;
   csvName: string;
@@ -321,6 +419,7 @@ export interface DatasetOverview {
   quality: DatasetQualityReport;
   model: ModelSummary;
   architectures: Record<ModelArchitectureId, ArchitectureSpec>;
+  curationSummary: CurationSummary;
 }
 
 export interface TestFileEntry {

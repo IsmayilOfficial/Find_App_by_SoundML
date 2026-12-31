@@ -17,8 +17,9 @@ interface TopBarProps {
 const ROUTE_TITLES: Record<NavRoute, { title: string; subtitle: string }> = {
   dashboard: { title: 'Overview Dashboard', subtitle: 'Corpus health, training benchmarks & activity' },
   studio: { title: 'Audio Intelligence Studio', subtitle: 'Interactive DSP inspection & real-time MFCC inference' },
-  lab: { title: 'Machine Learning Laboratory', subtitle: 'Hyperparameters, live epochs, confusion matrix & F1 metrics' },
-  explorer: { title: 'Dataset Explorer', subtitle: 'Sample audit, quality anomalies, outliers & export' },
+  lab: { title: 'Machine Learning Laboratory', subtitle: 'Hyperparameters, grid search sweeps, confusion matrix & F1 metrics' },
+  features: { title: 'Acoustic Feature Map', subtitle: 'Interactive 2D PCA cluster explorer & error analysis' },
+  explorer: { title: 'Dataset Explorer', subtitle: 'Sample audit, inline curation, outliers & import wizard' },
   analyst: { title: 'AI Data Analyst', subtitle: 'Statistical diagnostics over confusion pairs & hyperparameters' },
   reports: { title: 'Experiments & Reports', subtitle: 'Run comparisons, prediction logs & PDF/CSV exports' },
 };
